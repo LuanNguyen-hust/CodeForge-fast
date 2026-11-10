@@ -13,3 +13,4 @@ __pycache__/
 .pytest_cache/
 .venv/
 compile_commands.json
+.agents/
