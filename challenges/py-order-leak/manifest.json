@@ -1,0 +1,11 @@
+{
+  "slug": "py-order-leak",
+  "title": "Fix Connection Pool Starvation in Order Service",
+  "language": "python",
+  "difficulty": "HARD",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}
