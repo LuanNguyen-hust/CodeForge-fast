@@ -1,0 +1,15 @@
+{
+  "name": "codeforge",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "infra:up": "docker compose up -d",
+    "infra:down": "docker compose down",
+    "build": "pnpm -r run build",
+    "build:cpp": "cmake -S services/cpp-worker -B services/cpp-worker/build && cmake --build services/cpp-worker/build",
+    "test:seed": "cd challenges/py-order-leak && uv run pytest public_tests/"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

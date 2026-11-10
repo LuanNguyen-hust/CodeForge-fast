@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+.next/
+*.o
+*.a
+*.so
+.env
+pgdata/
+redisdata/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+compile_commands.json
