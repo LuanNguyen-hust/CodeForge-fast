@@ -1,0 +1,163 @@
+name: CodeForge CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typescript-and-api:
+    name: TypeScript Contracts & API Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install Monorepo Dependencies
+        run: |
+          pnpm install --frozen-lockfile=false
+          pnpm approve-builds --all
+
+      - name: Build Shared Types Package
+        run: pnpm --filter @codeforge/shared-types run build
+
+      - name: Generate Prisma Client
+        run: pnpm --filter @codeforge/api run db:generate
+
+      - name: Build Monorepo TypeScript Packages
+        run: pnpm -r run build
+
+  challenge-fixtures:
+    name: Python Challenge Verification
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: challenges/py-order-leak
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python Environment
+        run: |
+          uv venv
+          uv sync
+
+      - name: Verify Public Tests Pass on Baseline
+        run: uv run pytest public_tests/
+
+      - name: Verify Baseline Fails Hidden Concurrency Test
+        run: |
+          if uv run pytest hidden_tests/; then
+            echo "Error: Baseline code unexpectedly passed hidden tests without fix!"
+            exit 1
+          else
+            echo "Baseline correctly failed hidden concurrency test as expected."
+          fi
+
+      - name: Verify & Apply Canonical Solution Patch
+        run: |
+          git apply --check canonical.patch
+          git apply canonical.patch
+
+      - name: Verify Both Public & Hidden Tests Pass with Solution
+        run: |
+          uv run pytest public_tests/
+          uv run pytest hidden_tests/
+
+  cpp-worker:
+    name: C++20 Worker Daemon Build & Sanity Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Build Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build
+
+      - name: Configure CMake
+        run: cmake -S services/cpp-worker -B services/cpp-worker/build -G Ninja
+
+      - name: Compile Worker Daemon
+        run: cmake --build services/cpp-worker/build
+
+      - name: Execute Worker Sanity Check
+        run: |
+          OUTPUT=$(./services/cpp-worker/build/worker_daemon)
+          echo "Worker Daemon Output: $OUTPUT"
+          echo "$OUTPUT" | grep '"ready":true'
+          echo "$OUTPUT" | grep '"worker":"codeforge_cpp20"'
+
+  database-schema-validation:
+    name: PostgreSQL & Prisma Schema Validation
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password123
+          POSTGRES_DB: codeforge_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Install Dependencies
+        run: |
+          pnpm install --frozen-lockfile=false
+          pnpm approve-builds --all
+
+      - name: Test Database Schema Push
+        env:
+          DATABASE_URL: "postgresql://postgres:password123@localhost:5432/codeforge_test?schema=public"
+        run: pnpm --filter @codeforge/api run db:push
