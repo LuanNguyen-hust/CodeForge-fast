@@ -1,0 +1,90 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum ChallengeDifficulty {
+  MEDIUM
+  HARD
+  STAFF
+}
+
+enum SessionMode {
+  B2C_TRAIN
+  B2B_OA
+}
+
+enum SessionStatus {
+  ACTIVE
+  SUBMITTED
+  GRADED
+}
+
+model Challenge {
+  id              String              @id @default(uuid()) @db.Uuid
+  slug            String              @unique @db.VarChar(120)
+  title           String              @db.VarChar(255)
+  difficulty      ChallengeDifficulty
+  language        String              @db.VarChar(30)
+  baseRepoS3Uri   String              @map("base_repo_s3_uri")
+  canonicalDiff   String              @map("canonical_diff") @db.Text
+  rootCauseRubric Json                @map("root_cause_rubric")
+  bannedPaths     String[]            @default([]) @map("banned_paths")
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  sessions        Session[]
+
+  @@map("challenges")
+}
+
+model Session {
+  id                String           @id @default(uuid()) @db.Uuid
+  userId            String           @map("user_id") @db.Uuid
+  challengeId       String           @map("challenge_id") @db.Uuid
+  mode              SessionMode
+  oaAssessmentId    String?          @map("oa_assessment_id") @db.Uuid
+  status            SessionStatus    @default(ACTIVE)
+  lastFlushedSeqId  Int              @default(0) @map("last_flushed_seq_id")
+  startedAt         DateTime         @default(now()) @map("started_at") @db.Timestamptz
+  submittedAt       DateTime?        @map("submitted_at") @db.Timestamptz
+  challenge         Challenge        @relation(fields: [challengeId], references: [id])
+  telemetryEvents   TelemetryEvent[]
+  submissions       Submission[]
+
+  @@map("sessions")
+}
+
+model TelemetryEvent {
+  id        BigInt   @id @default(autoincrement())
+  sessionId String   @map("session_id") @db.Uuid
+  seqId     Int      @map("seq_id")
+  eventType String   @map("event_type") @db.VarChar(40)
+  clientTs  DateTime @map("client_ts") @db.Timestamptz
+  payload   Json
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, seqId])
+  @@index([sessionId, seqId(sort: Asc)], map: "idx_telemetry_session_seq")
+  @@map("telemetry_events")
+}
+
+model Submission {
+  id                  String   @id @default(uuid()) @db.Uuid
+  sessionId           String   @map("session_id") @db.Uuid
+  finalGitDiff        String   @map("final_git_diff") @db.Text
+  executionStatus     String   @map("execution_status") @db.VarChar(30)
+  deterministicPass   Boolean  @map("deterministic_pass")
+  publicTestsPassed   Int      @map("public_tests_passed")
+  hiddenTestsPassed   Int      @map("hidden_tests_passed")
+  peakMemoryKb        Int      @map("peak_memory_kb")
+  cpuTimeUs           BigInt   @map("cpu_time_us")
+  astDiffSummary      Json     @map("ast_diff_summary")
+  llmScorecard        Json?    @map("llm_scorecard")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz
+  session             Session  @relation(fields: [sessionId], references: [id])
+
+  @@map("submissions")
+}
