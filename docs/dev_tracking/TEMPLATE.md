@@ -7,7 +7,8 @@
 * **Date:** YYYY-MM-DD
 * **Author / Contributor:** [Name / GitHub Handle]
 * **Session Type:** [Boilerplate | Architecture | Feature | Bugfix | Refactoring | DevOps]
-* **Target Milestone / Tasks:** [e.g., M1.1, M2.1, Zone B Initialization]
+* **Target Zone:** [Zone A: Human Core | Zone B: Agent Plumbing | Cross-Zone Contract]
+* **Target Milestone / Tasks:** [e.g., M1.1, M2.1, M2.2]
 * **Session Status:** [✅ Completed | 🟡 Partially Completed | 🔴 Blocked]
 
 ---
@@ -71,8 +72,8 @@ Document any unexpected behavior, compile errors, or environment quirks encounte
 
 ## 7. Immediate Next Steps for Next Development Session
 
-Prioritized checklist for the upcoming session:
+Prioritized checklist for the upcoming session (with Zone classification):
 
-* [ ] Task 1 (Immediate priority)
-* [ ] Task 2
-* [ ] Task 3
+* [ ] **[Zone A/B/Cross-Zone]** Task 1 (Immediate priority)
+* [ ] **[Zone A/B/Cross-Zone]** Task 2
+* [ ] **[Zone A/B/Cross-Zone]** Task 3

@@ -7,6 +7,7 @@
 * **Date:** 2026-11-10
 * **Author / Contributor:** Luan Thanh (`LuanNguyen-hust`)
 * **Session Type:** Boilerplate | Infrastructure | DevOps
+* **Target Zone:** Zone B (Agent Plumbing & Boilerplate Scaffolding)
 * **Target Milestone / Tasks:** Phase 1 Module 1 (M1.1 – M1.4), Module 2 (M2.1), Zone B Initial Setup
 * **Session Status:** ✅ Completed
 
@@ -141,10 +142,10 @@
 
 ## 7. Immediate Next Steps for Next Development Session
 
-* [ ] **Docker Engine Setup:** Start local Docker engine on WSL host (`sudo systemctl start docker` or launch Docker Desktop) and verify with `docker compose version`.
-* [ ] **Local Database Migration:** Spin up Postgres & Redis (`pnpm run infra:up`) and execute `pnpm --filter @codeforge/api run db:push` to migrate the Prisma schema into PostgreSQL 16.
-* [ ] **Phase 1 Module 2 (Task M2.2 & M2.3):**
+* [ ] **[Zone B: Agent Plumbing / DevOps] Docker Engine Setup:** Start local Docker engine on WSL host (`sudo systemctl start docker` or launch Docker Desktop) and verify with `docker compose version`.
+* [ ] **[Zone B: Agent Plumbing / DB] Local Database Migration:** Spin up Postgres & Redis (`pnpm run infra:up`) and execute `pnpm --filter @codeforge/api run db:push` to migrate the Prisma schema into PostgreSQL 16.
+* [ ] **[Zone A: Human Core Logic] Phase 1 Module 2 (Task M2.2 & M2.3):**
   * Implement `WorkspaceTransaction` in `services/cpp-worker/src/workspace_transaction.cpp` (banned paths validation, git patch application, and RAII workspace reset).
   * Integrate native `tree-sitter` C parser in `services/cpp-worker` for AST structural diffing and comment stripping.
-* [ ] **Phase 1 Module 3 (Task M3.1 & M3.2):**
+* [ ] **[Zone A: Human Core Logic] Phase 1 Module 3 (Task M3.1 & M3.2):**
   * Implement Fastify Control Plane API endpoints (`GET /api/challenges/:slug`, `POST /api/sessions`, and `PUT /api/sessions/:id/patch`).
