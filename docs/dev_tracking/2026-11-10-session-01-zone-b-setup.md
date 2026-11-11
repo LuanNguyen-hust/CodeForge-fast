@@ -142,8 +142,8 @@
 
 ## 7. Immediate Next Steps for Next Development Session
 
-* [ ] **[Zone B: Agent Plumbing / DevOps] Docker Engine Setup:** Start local Docker engine on WSL host (`sudo systemctl start docker` or launch Docker Desktop) and verify with `docker compose version`.
-* [ ] **[Zone B: Agent Plumbing / DB] Local Database Migration:** Spin up Postgres & Redis (`pnpm run infra:up`) and execute `pnpm --filter @codeforge/api run db:push` to migrate the Prisma schema into PostgreSQL 16.
+* [x] **[Zone B: Agent Plumbing / DevOps] Docker Engine Setup:** Start local Docker engine on WSL host (`sudo systemctl start docker` or launch Docker Desktop) and verify with `docker compose version`.
+* [x] **[Zone B: Agent Plumbing / DB] Local Database Migration:** Spin up Postgres & Redis (`pnpm run infra:up`) and execute `pnpm --filter @codeforge/api run db:push` to migrate the Prisma schema into PostgreSQL 16. (See `docs/dev_tracking/2026-11-11-session-02-docker-engine-setup.md`)
 * [ ] **[Zone A: Human Core Logic] Phase 1 Module 2 (Task M2.2 & M2.3):**
   * Implement `WorkspaceTransaction` in `services/cpp-worker/src/workspace_transaction.cpp` (banned paths validation, git patch application, and RAII workspace reset).
   * Integrate native `tree-sitter` C parser in `services/cpp-worker` for AST structural diffing and comment stripping.
