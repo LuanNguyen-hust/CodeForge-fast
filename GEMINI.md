@@ -55,3 +55,5 @@ Whenever creating or updating files in `docs/dev_tracking/`:
 * Prefix all checklist items and task breakdowns with their zone:
   * `[Zone A: Human Core Logic]`
   * `[Zone B: Agent Plumbing]`
+* **Session Lifecycle & Conclusion:** A session document remains active (`🟡 In Progress`) throughout the conversation. It is only marked `✅ Completed` when the user explicitly confirms conclusion, or when a new conversation starts.
+* **Resumption Protocol:** When instructed to start or resume from a specific dev-tracking document, always inspect the checklist to find the **first incomplete task (`[ ]`)** and resume execution directly from that task.

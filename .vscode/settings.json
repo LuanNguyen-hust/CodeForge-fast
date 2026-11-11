@@ -1,3 +1,23 @@
 {
-    "cmake.sourceDirectory": "/home/dave/CodeForge/services/cpp-worker"
+    "cmake.sourceDirectory": "/home/dave/CodeForge/services/cpp-worker",
+    "editor.formatOnSave": true,
+    "editor.formatOnType": false,
+    "editor.formatOnPaste": false,
+    "[cpp]": {
+        "editor.formatOnSave": true
+    },
+    "[c]": {
+        "editor.formatOnSave": true
+    },
+    "[typescript]": {
+        "editor.formatOnSave": true
+    },
+    "[python]": {
+        "editor.formatOnSave": true
+    },
+    "C_Cpp.formatting": "Default",
+    "C_Cpp.clang_format_style": "file",
+    "C_Cpp.clang_format_fallbackStyle": "Google",
+    "C_Cpp.default.cppStandard": "c++20",
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/services/cpp-worker/build/compile_commands.json"
 }
