@@ -123,8 +123,40 @@ TEST_F(WorkspaceTransactionFixture, ValidatesAndAppliesSafePatch) {
         EXPECT_NE(patched_content.find("return 42;"), std::string::npos);
     }
 
-    // Once tx destructs, reset_workspace should revert files to HEAD
-    // (This will pass once reset_workspace is implemented)
+    // Once tx destructs, reset_workspace() reverts tracked files back to HEAD
+    std::string reverted_content = read_file(temp_dir_ / "src" / "solution.cpp");
+    EXPECT_NE(reverted_content.find("return 0;"), std::string::npos);
+    EXPECT_EQ(reverted_content.find("return 42;"), std::string::npos);
+}
+
+TEST_F(WorkspaceTransactionFixture, CleansUntrackedFilesOnDestruction) {
+    std::string safe_patch =
+        "diff --git a/src/solution.cpp b/src/solution.cpp\n"
+        "index ac9efb3..d505b94 100644\n"
+        "--- a/src/solution.cpp\n"
+        "+++ b/src/solution.cpp\n"
+        "@@ -1,3 +1,3 @@\n"
+        " int solve() {\n"
+        "-    return 0;\n"
+        "+    return 42;\n"
+        " }\n";
+
+    std::vector<std::string> banned = {"hidden_tests/"};
+    std::filesystem::path untracked_file = temp_dir_ / "src" / "junk.tmp";
+
+    {
+        codeforge::WorkspaceTransaction tx(temp_dir_, safe_patch, banned);
+        EXPECT_TRUE(tx.is_applied());
+
+        // Simulate evaluation producing an untracked build artifact / temporary file
+        std::ofstream ofs(untracked_file);
+        ofs << "temporary build artifact";
+        ofs.close();
+        ASSERT_TRUE(std::filesystem::exists(untracked_file));
+    }
+
+    // After RAII destruction, git clean -fd must remove untracked files
+    EXPECT_FALSE(std::filesystem::exists(untracked_file));
 }
 
 }  // namespace

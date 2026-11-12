@@ -12,7 +12,7 @@
   * [Zone A: Human Core Logic] Complete `WorkspaceTransaction` core logic (`validate_patch_headers`, `apply_patch`, `reset_workspace`)
   * [Zone B: Agent Plumbing] Expand GoogleTest test suite for `WorkspaceTransaction` (traversal, symlink, clean patch)
   * [Zone B: Agent Plumbing] Verify build & unit test execution
-* **Session Status:** 🟡 In Progress
+* **Session Status:** ✅ Completed
 
 ---
 
@@ -33,11 +33,11 @@
   * [x] Fix the `"b/"` prefix typo in `extract_paths`.
   * [x] Fix loop return and closing brace in `validate_patch_headers`.
   * [x] Run `cmake --build services/cpp-worker/build --target unit_tests` and `./services/cpp-worker/build/unit_tests`.
-* [ ] **[Zone A: Human Core Logic] Implement `apply_patch` & `reset_workspace`:**
+* [x] **[Zone A: Human Core Logic] Implement `apply_patch` & `reset_workspace`:**
   * [x] Execute `git apply --whitespace=nowarn -` via POSIX subprocess execution inside `repo_root_`.
-  * [ ] Execute `git reset --hard HEAD && git clean -fd` inside `reset_workspace()`.
+  * [x] Execute `git reset --hard HEAD && git clean -fd` inside `reset_workspace()`.
 * [x] **[Zone B: Agent Plumbing] Expand Unit Test Matrix:**
-  * [x] Add unit tests for path traversal (`../`), symlink blocking (`120000`), and clean git patch application.
+  * [x] Add unit tests for path traversal (`../`), symlink blocking (`120000`), clean git patch application, and RAII rollback.
 
 ---
 
@@ -61,6 +61,13 @@
    * Initialized git repository with baseline commit in `WorkspaceTransactionFixture::SetUp()` to simulate warm execution container.
 4. **[Zone B: Agent Plumbing] Architecture Decision Record (ADR 0003):**
    * Authored `docs/adr/0003-subprocess-execution-posix-spawn-migration.md` documenting `posix_spawn` vs `fork()` page-table mechanics and concrete performance thresholds for future optimization.
+5. **[Zone A: Human Core Logic] RAII Workspace Reset & Error Logging:**
+   * Implemented `execute_git(repo_root, args)` helper encapsulating `fork()`, `execvp()`, `waitpid()`, and status inspection.
+   * Chained `git reset --hard HEAD` and `git clean -fd` inside `reset_workspace()`.
+   * Added observability error logging via `std::cerr` on fork/exit failures without violating `noexcept` destructor safety.
+6. **[Zone B: Agent Plumbing] RAII Rollback & Untracked File Cleanup Tests:**
+   * Added test assertion verifying tracked file reverts back to baseline `HEAD` content upon transaction scope exit.
+   * Added `CleansUntrackedFilesOnDestruction` test verifying untracked files are purged by `git clean -fd`.
 
 ---
 
@@ -69,7 +76,7 @@
 | Check / Test Target | Command Run | Result | Notes |
 | :--- | :--- | :---: | :--- |
 | **Unit Test Build** | `cmake --build services/cpp-worker/build --target unit_tests` | **PASS** | 100% compiled & linked cleanly |
-| **Patch Validation & Execution Suite** | `./services/cpp-worker/build/unit_tests` | **PASS** | All 4 test cases passed (149 ms total) |
+| **Full Security & RAII Suite** | `./services/cpp-worker/build/unit_tests` | **PASS** | All 5 test cases passed (229 ms total) |
 
 ---
 
@@ -89,15 +96,23 @@
 
 ## 6. Experience Gained & Lessons Learned
 
-*(To be updated as session progresses)*
+* **The Pipe EOF Invariant:** A pipe reader only receives EOF when *all* open write file descriptors across all processes are closed. Failing to close the inherited `pipefd[1]` in the child process prevents Git from terminating, causing deadlocks.
+* **Sequential Subprocess Coordination:** Multiple subprocesses modifying the same filesystem target (e.g. `git reset` followed by `git clean`) must be coordinated with `waitpid()`. Otherwise, concurrent execution creates file lock collisions (e.g., `.git/index.lock`).
+* **RAII Destructor Exception Invariant:** In C++11+, destructors are implicitly `noexcept`. Cleanup logic inside `~WorkspaceTransaction()` / `reset_workspace()` must never throw exceptions; errors must be handled via status codes and observability logs (`std::cerr`).
+* **Clean Code & Helper Encapsulation:** Encapsulating repetitive POSIX boilerplate (`fork`, `execvp`, `waitpid`, status checks) into a concise static helper (`execute_git`) keeps the domain logic in `reset_workspace()` clean, readable, and DRY.
 
 ---
 
 ## 7. Immediate Next Steps for Next Development Session
 
-Prioritized task list for the upcoming session (with Zone classification). Note: Progress is not tracked here; at session conclusion, uncompleted items from Section 1.1 and newly identified tasks will be compiled here:
+Prioritized task list for the upcoming session (with Zone classification). Note: Progress is not tracked here; at session conclusion, uncompleted items from Section 1.1 and newly identified tasks are compiled here:
 
-* **[Zone A: Human Core Logic] Subprocess Execution in `apply_patch` & `reset_workspace`:**
-  * Implement safe execution of `git apply` via stdin and `git reset --hard HEAD && git clean -fd`.
-* **[Zone B: Agent Plumbing] Verify End-to-End Test Execution:**
-  * Run test suite verifying safe patch application and automatic rollback upon destruction.
+* **[Zone B: Agent Plumbing] Header Skeleton & CMake Configuration for `CgroupSupervisor`:**
+  * Define header `services/cpp-worker/include/cgroup_supervisor.hpp` with resource limits struct (`max_memory_bytes`, `cpu_max_quota_us`, `timeout_ms`).
+  * Add `cgroup_supervisor.cpp` to `worker_daemon` and `unit_tests` CMake targets.
+* **[Zone A: Human Core Logic] Implement Cgroups v2 Supervisor (`cgroup_supervisor.cpp`):**
+  * Implement cgroup hierarchy creation (`/sys/fs/cgroup/codeforge/<session_id>`).
+  * Write resource limits into `memory.max` and `cpu.max`.
+  * Implement child process attachment via `cgroup.procs` and process execution monitoring using `wait4()` and `getrusage()` to profile CPU time and peak RSS memory.
+* **[Zone B: Agent Plumbing] `CgroupSupervisor` GoogleTest Harness:**
+  * Author test cases in `services/cpp-worker/tests/test_cgroup_supervisor.cpp` testing CPU timeout enforcement and memory limit kill behavior (OOM).

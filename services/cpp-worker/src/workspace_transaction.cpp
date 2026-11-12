@@ -2,6 +2,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <iostream>
 #include <sstream>
 #include <workspace_transaction.hpp>
 
@@ -62,6 +63,28 @@ DiffPaths extract_paths(const std::string_view line) {
     }
 
     return {};
+}
+
+bool execute_git(const std::filesystem::path& repo_root, char* const args[]) {
+    pid_t pid = fork();
+
+    if (pid < 0) {
+        std::cerr << "[WorkspaceTransaction] Error: fork() failed\n";
+        return false;
+    } else if (pid == 0) {
+        execvp("git", args);
+        _exit(127);
+    }
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::cerr << "[WorkspaceTransaction] Git command failed with exit code "
+                  << WEXITSTATUS(status) << '\n';
+        return false;
+    }
+
+    return true;
 }
 }  // namespace
 WorkspaceTransaction::WorkspaceTransaction(const std::filesystem::path& repo_root,
@@ -153,6 +176,18 @@ bool WorkspaceTransaction::apply_patch(const std::string& patch) {
     return false;
 }
 
-void WorkspaceTransaction::reset_workspace() {}
-
+void WorkspaceTransaction::reset_workspace() {
+    char* const reset_args[] = {const_cast<char*>("git"),
+                                const_cast<char*>("-C"),
+                                const_cast<char*>(repo_root_.c_str()),
+                                const_cast<char*>("reset"),
+                                const_cast<char*>("--hard"),
+                                const_cast<char*>("HEAD"),
+                                nullptr};
+    execute_git(repo_root_, reset_args);
+    char* const clean_args[] = {
+        const_cast<char*>("git"),   const_cast<char*>("-C"),  const_cast<char*>(repo_root_.c_str()),
+        const_cast<char*>("clean"), const_cast<char*>("-fd"), nullptr};
+    execute_git(repo_root_, clean_args);
+}
 }  // namespace codeforge
