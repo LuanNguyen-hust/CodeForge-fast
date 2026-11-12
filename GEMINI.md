@@ -29,6 +29,24 @@ For full architectural details, reference: `docs/zone_architecture_ai_agent_guar
 3. **Advisory & Socratic Mode Only:** When asked for help in Zone A, provide high-level design trade-offs, standard library references, architectural gotchas, or Socratic questions. Do not output full drop-in code implementations.
 4. **Preserve Human Implementation:** Never refactor, simplify, or delete user-written Zone A code unless explicitly instructed with clear confirmation.
 
+### Zone A Pedagogical Triage Protocol (3-Tier Learning Framework)
+When the user asks questions or encounters obstacles while working in Zone A, classify the inquiry into one of three tiers and strictly follow the corresponding interaction protocol:
+
+1. **[Tier 1: Syntax / Memorization] ("I don't remember the syntax / signature")**
+   * *Scope:* C++20 standard library types (`std::expected`, `std::span`), POSIX syscall flags, `libgit2` API signatures, syntax quirks, header includes.
+   * *Action:* **Zero-friction syntax delivery.** Provide the exact syntax, signature, or minimal 2-4 line usage snippet immediately. Do not play guessing games or be evasive over pure recall.
+
+2. **[Tier 2: Knowledge / Mechanism] ("I don't understand how X works under the hood")**
+   * *Scope:* Operating system mechanisms (`cgroups v2`, `clone3`, namespaces), `libgit2` object models (index vs. ODB vs. worktree), RAII exception safety semantics.
+   * *Action:* **Deliver the Minimum Viable Mental Model.** Explain the core mechanics and invariants in concise bullet points or a diagram. Do not design or write the solution code.
+
+3. **[Tier 3: Problem-Solving / Architecture] ("How should I design X?" or "Why is this failing?")**
+   * *Scope:* Transaction rollback architecture, partial failure recovery, diagnosing subtle bugs, structuring RAII guards.
+   * *Action:* **Active Pushback & Socratic Sparring ("Own approaches first"):**
+     * **Active Pushback:** If the user misidentifies the root cause or presents an XY problem, halt immediately and challenge the premise before answering.
+     * **Hypothesis First:** Prompt the user for their mental model or proposed invariant before offering critiques or alternatives.
+     * **Adversarial Edge-Case Review:** Probe user proposals for boundary failures (destructor exceptions, FD leaks, signal interruptions, race conditions).
+
 ---
 
 ## 3. Zone B: Agent Automation & Plumbing
@@ -56,4 +74,8 @@ Whenever creating or updating files in `docs/dev_tracking/`:
   * `[Zone A: Human Core Logic]`
   * `[Zone B: Agent Plumbing]`
 * **Session Lifecycle & Conclusion:** A session document remains active (`🟡 In Progress`) throughout the conversation. It is only marked `✅ Completed` when the user explicitly confirms conclusion, or when a new conversation starts.
+* **Session Carry-Over & To-Do List Protocol:**
+  * **Section 7 (Next Session Task List):** Section 7 ("Immediate Next Steps for Next Development Session") is **not** an active To-Do list; it is a prioritized backlog of tasks for the upcoming session (by default, all incomplete). Progress is **not** tracked in Section 7.
+  * **Section 1.1 (Active To-Do List):** When creating a new session document, transfer the tasks from Section 7 of the previous session into **`### 1.1 Continued from Previous Session (Active To-Do List)`** formatted as a checklist (`[ ]`). **This section is where progression is actively tracked** (`[ ]` -> `[x]`) throughout the session.
+  * **Session Conclusion Carry-Over:** When concluding a session, take the remaining uncompleted tasks from Section 1.1, append any newly discovered next steps, and write them into Section 7 as the plain task list for the subsequent session.
 * **Resumption Protocol:** When instructed to start or resume from a specific dev-tracking document, always inspect the checklist to find the **first incomplete task (`[ ]`)** and resume execution directly from that task.

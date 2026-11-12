@@ -1,11 +1,54 @@
 #include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include "workspace_transaction.hpp"
 
-TEST(WorkspaceTransactionTest, BlocksBannedPathModification) {
-    std::filesystem::path temp_dir = std::filesystem::temp_directory_path() / "test_repo";
-    std::filesystem::create_directories(temp_dir);
+namespace {
 
-    std::string malicious_patch = 
+class WorkspaceTransactionFixture : public ::testing::Test {
+protected:
+    std::filesystem::path temp_dir_;
+
+    void SetUp() override {
+        temp_dir_ = std::filesystem::temp_directory_path() /
+                    ("cf_test_repo_" +
+                     std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(temp_dir_ / "src");
+
+        // Create baseline file to patch
+        std::ofstream ofs(temp_dir_ / "src" / "solution.cpp");
+        ofs << "int solve() {\n    return 0;\n}\n";
+        ofs.close();
+
+        // Initialize git repo with a baseline commit (simulating warm container state)
+        std::string cmd =
+            "git -C " + temp_dir_.string() + " init -q && " +
+            "git -C " + temp_dir_.string() + " config user.name 'CodeForge' && " +
+            "git -C " + temp_dir_.string() + " config user.email 'worker@codeforge.local' && " +
+            "git -C " + temp_dir_.string() + " add . && " +
+            "git -C " + temp_dir_.string() + " commit -m 'Initial commit' -q";
+        int ret = std::system(cmd.c_str());
+        ASSERT_EQ(ret, 0);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir_, ec);
+    }
+
+    std::string read_file(const std::filesystem::path& path) {
+        std::ifstream ifs(path);
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    }
+};
+
+TEST_F(WorkspaceTransactionFixture, BlocksBannedPathModification) {
+    std::string malicious_patch =
+        "diff --git a/hidden_tests/test_secret.py b/hidden_tests/test_secret.py\n"
         "--- a/hidden_tests/test_secret.py\n"
         "+++ b/hidden_tests/test_secret.py\n"
         "@@ -1,1 +1,1 @@\n"
@@ -14,12 +57,74 @@ TEST(WorkspaceTransactionTest, BlocksBannedPathModification) {
 
     std::vector<std::string> banned = {"hidden_tests/"};
 
-    // Instantiate your Zone A transaction
-    codeforge::WorkspaceTransaction tx(temp_dir, malicious_patch, banned);
+    codeforge::WorkspaceTransaction tx(temp_dir_, malicious_patch, banned);
 
-    // Expect security check to reject banned path
     EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::BANNED_PATH_MODIFIED);
     EXPECT_FALSE(tx.is_applied());
-
-    std::filesystem::remove_all(temp_dir);
 }
+
+TEST_F(WorkspaceTransactionFixture, BlocksPathTraversal) {
+    std::string traversal_patch =
+        "diff --git a/../escape.txt b/../escape.txt\n"
+        "--- a/../escape.txt\n"
+        "+++ b/../escape.txt\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-clean\n"
+        "+pwned\n";
+
+    std::vector<std::string> banned = {"hidden_tests/"};
+
+    codeforge::WorkspaceTransaction tx(temp_dir_, traversal_patch, banned);
+
+    EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::PATH_TRAVERSAL_DETECTED);
+    EXPECT_FALSE(tx.is_applied());
+}
+
+TEST_F(WorkspaceTransactionFixture, BlocksSymlinkCreation) {
+    std::string symlink_patch =
+        "diff --git a/pwn_link b/pwn_link\n"
+        "new file mode 120000\n"
+        "index 0000000..e69de29\n"
+        "--- /dev/null\n"
+        "+++ b/pwn_link\n"
+        "@@ -0,0 +1 @@\n"
+        "+/etc/passwd\n";
+
+    std::vector<std::string> banned = {"hidden_tests/"};
+
+    codeforge::WorkspaceTransaction tx(temp_dir_, symlink_patch, banned);
+
+    EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::SYMLINK_CREATION_BLOCKED);
+    EXPECT_FALSE(tx.is_applied());
+}
+
+TEST_F(WorkspaceTransactionFixture, ValidatesAndAppliesSafePatch) {
+    std::string safe_patch =
+        "diff --git a/src/solution.cpp b/src/solution.cpp\n"
+        "index ac9efb3..d505b94 100644\n"
+        "--- a/src/solution.cpp\n"
+        "+++ b/src/solution.cpp\n"
+        "@@ -1,3 +1,3 @@\n"
+        " int solve() {\n"
+        "-    return 0;\n"
+        "+    return 42;\n"
+        " }\n";
+
+    std::vector<std::string> banned = {"hidden_tests/", ".github/"};
+
+    {
+        codeforge::WorkspaceTransaction tx(temp_dir_, safe_patch, banned);
+
+        EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::SAFE);
+        EXPECT_TRUE(tx.is_applied());
+
+        // Verify the file on disk was patched
+        std::string patched_content = read_file(temp_dir_ / "src" / "solution.cpp");
+        EXPECT_NE(patched_content.find("return 42;"), std::string::npos);
+    }
+
+    // Once tx destructs, reset_workspace should revert files to HEAD
+    // (This will pass once reset_workspace is implemented)
+}
+
+}  // namespace

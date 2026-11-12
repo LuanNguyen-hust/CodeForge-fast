@@ -19,6 +19,12 @@
 * **Problem Being Solved:** What specific gap, bottleneck, or feature was addressed?
 * **Success Criteria:** How do we know this session succeeded?
 
+### 1.1 Continued from Previous Session (Active To-Do List)
+
+<!-- Copy all incomplete tasks [ ] from Section 7 of the previous session log here -->
+* [ ] **[Zone A/B/Cross-Zone]** [Task carried over from previous session]
+* [ ] **[Zone A/B/Cross-Zone]** [Task carried over from previous session]
+
 ---
 
 ## 2. Key Architectural Decisions & Framework Choices
@@ -72,8 +78,8 @@ Document any unexpected behavior, compile errors, or environment quirks encounte
 
 ## 7. Immediate Next Steps for Next Development Session
 
-Prioritized checklist for the upcoming session (with Zone classification):
+Prioritized task list for the upcoming session (with Zone classification). Note: This section is a backlog of upcoming tasks (not an active checklist; do not track progress here). At session conclusion, carry forward uncompleted tasks from Section 1.1 and add any newly discovered next steps:
 
-* [ ] **[Zone A/B/Cross-Zone]** Task 1 (Immediate priority)
-* [ ] **[Zone A/B/Cross-Zone]** Task 2
-* [ ] **[Zone A/B/Cross-Zone]** Task 3
+* **[Zone A/B/Cross-Zone]** Task 1 (Immediate priority)
+* **[Zone A/B/Cross-Zone]** Task 2
+* **[Zone A/B/Cross-Zone]** Task 3
