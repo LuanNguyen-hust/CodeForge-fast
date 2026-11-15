@@ -23,6 +23,8 @@ enable_testing()
 
 add_executable(worker_daemon
     src/main.cpp
+    src/workspace_transaction.cpp
+    src/cgroup_supervisor.cpp
 )
 target_include_directories(worker_daemon PRIVATE include)
 
@@ -30,7 +32,9 @@ target_link_libraries(worker_daemon PRIVATE nlohmann_json::nlohmann_json)
 
 add_executable(unit_tests
     tests/test_workspace_transaction.cpp
+    tests/test_cgroup_supervisor.cpp
     src/workspace_transaction.cpp
+    src/cgroup_supervisor.cpp
 )
 
 target_include_directories(unit_tests PRIVATE include)

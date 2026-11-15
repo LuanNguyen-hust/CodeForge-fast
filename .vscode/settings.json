@@ -19,5 +19,6 @@
     "C_Cpp.clang_format_style": "file",
     "C_Cpp.clang_format_fallbackStyle": "Google",
     "C_Cpp.default.cppStandard": "c++20",
-    "C_Cpp.default.compileCommands": "${workspaceFolder}/services/cpp-worker/build/compile_commands.json"
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/services/cpp-worker/build/compile_commands.json",
+    "editor.inlineSuggest.enabled": false
 }
