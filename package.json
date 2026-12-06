@@ -7,6 +7,9 @@
     "infra:down": "docker compose down",
     "build": "pnpm -r run build",
     "build:cpp": "cmake -S services/cpp-worker -B services/cpp-worker/build && cmake --build services/cpp-worker/build",
+    "test:api": "pnpm --filter @codeforge/api run test",
+    "test:web": "pnpm --filter @codeforge/web run test",
+    "test:cpp": "ctest --test-dir services/cpp-worker/build --output-on-failure",
     "test:seed": "cd challenges/py-order-leak && uv run pytest public_tests/"
   },
   "devDependencies": {

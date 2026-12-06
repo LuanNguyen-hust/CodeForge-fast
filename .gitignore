@@ -14,3 +14,5 @@ __pycache__/
 .venv/
 compile_commands.json
 .agents/
+apps/web/public/monaco/
+*.tsbuildinfo

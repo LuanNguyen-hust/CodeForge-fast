@@ -4,3 +4,12 @@ import { ExecutionStatus } from '@codeforge/shared-types';
 export const prisma = new PrismaClient();
 
 export { ExecutionStatus };
+export { buildApp, type AppDependencies } from './app';
+export { loadApiConfig, type ApiConfig } from './config/env';
+export { HmacAuthVerifier, issueAccessToken, type IAuthVerifier } from './auth/auth-verifier';
+export { PrismaChallengeRepository } from './repositories/prisma-challenge-repository';
+export { PrismaSessionRepository } from './repositories/session-repository';
+export { FilesystemChallengeFileProvider } from './services/challenge-file-provider';
+export { WorkerPoolService } from './services/worker-pool';
+export { DockerWorkerFactory, LocalBinaryWorkerFactory } from './services/worker-process';
+export { RedisPatchStore, InMemoryPatchStore } from './stores/patch-store';

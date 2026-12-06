@@ -1,0 +1,119 @@
+import cors from '@fastify/cors';
+import rateLimit from '@fastify/rate-limit';
+import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import { ZodError } from 'zod';
+import type { IAuthVerifier } from './auth/auth-verifier';
+import type { ApiConfig } from './config/env';
+import { AppError } from './errors/app-error';
+import type { IChallengeRepository } from './repositories/challenge-repository';
+import type { ISessionRepository } from './repositories/session-repository';
+import { registerChallengeRoutes } from './routes/challenges';
+import { registerHealthRoutes } from './routes/health';
+import { registerSessionRoutes } from './routes/sessions';
+import type { IChallengeFileProvider } from './services/challenge-file-provider';
+import { ChallengeService } from './services/challenge-service';
+import { ExecutionService } from './services/execution-service';
+import { SessionService } from './services/session-service';
+import type { WorkerPoolService } from './services/worker-pool';
+import type { IPatchStore } from './stores/patch-store';
+
+export interface AppDependencies {
+  config: ApiConfig;
+  authVerifier: IAuthVerifier;
+  challengeRepo: IChallengeRepository;
+  sessionRepo: ISessionRepository;
+  patchStore: IPatchStore;
+  fileProvider: IChallengeFileProvider;
+  workerPool: WorkerPoolService;
+  checkDatabaseHealth: () => Promise<boolean>;
+  enableLogging?: boolean;
+}
+
+export function buildApp(deps: AppDependencies): FastifyInstance {
+  const app = Fastify({
+    logger: deps.enableLogging ?? false,
+    // Allow slight JSON envelope headroom above MAX_PATCH_BYTES so PatchStore enforces exact UTF-8 cap with 413.
+    bodyLimit: deps.config.maxPatchBytes + 65_536,
+  });
+
+  app.register(cors, {
+    origin: deps.config.corsOrigins.length > 0 ? deps.config.corsOrigins : false,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-User-Id'],
+  });
+
+  app.register(rateLimit, {
+    global: false,
+  });
+
+  app.addHook('onSend', async (_request, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Cache-Control', 'no-store');
+  });
+
+  app.setErrorHandler((error: FastifyError | Error, request, reply) => {
+    if (error instanceof AppError) {
+      return reply.code(error.statusCode).send({
+        error: error.code,
+        message: error.message,
+      });
+    }
+
+    if (error instanceof ZodError) {
+      return reply.code(400).send({
+        error: 'VALIDATION_ERROR',
+        message: error.issues.map((i) => i.message).join('; '),
+      });
+    }
+
+    const maybeFastify = error as FastifyError;
+    if (maybeFastify.statusCode === 429) {
+      return reply.code(429).send({
+        error: 'RATE_LIMITED',
+        message: 'Too many requests, please retry later',
+      });
+    }
+
+    if (maybeFastify.statusCode && maybeFastify.statusCode >= 400 && maybeFastify.statusCode < 500) {
+      return reply.code(maybeFastify.statusCode).send({
+        error: maybeFastify.code ?? 'BAD_REQUEST',
+        message: maybeFastify.message,
+      });
+    }
+
+    request.log.error({ err: error }, 'Unhandled API error');
+    return reply.code(500).send({
+      error: 'INTERNAL_SERVER_ERROR',
+      message: 'Internal server error',
+    });
+  });
+
+  const challengeService = new ChallengeService(deps.challengeRepo, deps.fileProvider);
+  const sessionService = new SessionService(deps.challengeRepo, deps.sessionRepo, deps.patchStore);
+  const executionService = new ExecutionService(
+    deps.sessionRepo,
+    deps.challengeRepo,
+    deps.patchStore,
+    deps.workerPool
+  );
+
+  app.register(async (instance) => {
+    await registerHealthRoutes(instance, {
+      patchStore: deps.patchStore,
+      workerPool: deps.workerPool,
+      checkDatabaseHealth: deps.checkDatabaseHealth,
+    });
+    await registerChallengeRoutes(instance, challengeService);
+    await registerSessionRoutes(instance, {
+      config: deps.config,
+      authVerifier: deps.authVerifier,
+      sessionService,
+      executionService,
+    });
+  });
+
+  return app;
+}
