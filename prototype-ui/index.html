@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CodeForge — Multi-File Debugging Workbench (UI Prototype)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+  <script defer src="./mock-data.js"></script>
+  <script defer src="./diff-engine.js"></script>
+  <script defer src="./syntax-highlighter.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <!-- =========================================================
+       VIEW 1: CHALLENGE CATALOG
+       ========================================================= -->
+  <div id="catalog-view" class="catalog-view">
+    <header class="catalog-header">
+      <div class="catalog-header-inner">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">&lt;/&gt;</span>
+          <div>
+            <span class="brand-name">CodeForge</span>
+            <span class="brand-tag">UI Prototype</span>
+          </div>
+        </div>
+
+        <div class="catalog-header-controls">
+          <div class="segmented" role="group" aria-label="Session Mode">
+            <button type="button" class="seg-btn active" data-mode="B2C_TRAIN">Training (B2C)</button>
+            <button type="button" class="seg-btn" data-mode="B2B_OA">Assessment (B2B)</button>
+          </div>
+          <button type="button" class="icon-btn" id="catalog-theme-toggle" title="Toggle Dark/Light Theme" aria-label="Toggle color theme">
+            <span class="theme-icon">☀</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="catalog-main">
+      <section class="catalog-hero">
+        <p class="eyebrow">Multi-File Repository Debugging</p>
+        <h1>Debug real production codebases, not isolated algorithms.</h1>
+        <p class="hero-subtitle">
+          Navigate multi-file modules, isolate concurrency &amp; resource bugs, inspect AST audits, and validate fixes under isolated Linux cgroups v2 execution.
+        </p>
+      </section>
+
+      <section class="catalog-toolbar" aria-label="Filter challenges">
+        <div class="search-wrap">
+          <span class="search-icon" aria-hidden="true">⌕</span>
+          <input
+            type="search"
+            id="catalog-search"
+            placeholder="Search challenges by title, slug, or symptom..."
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="filter-group">
+          <label class="sr-only" for="filter-language">Language</label>
+          <select id="filter-language" class="select-input">
+            <option value="ALL">All Languages</option>
+            <option value="python">Python</option>
+            <option value="cpp">C++20</option>
+          </select>
+
+          <label class="sr-only" for="filter-difficulty">Difficulty</label>
+          <select id="filter-difficulty" class="select-input">
+            <option value="ALL">All Difficulties</option>
+            <option value="EASY">Easy</option>
+            <option value="MEDIUM">Medium</option>
+            <option value="HARD">Hard</option>
+            <option value="STAFF">Staff</option>
+          </select>
+        </div>
+      </section>
+
+      <section id="catalog-grid" class="catalog-grid" aria-live="polite"></section>
+
+      <section id="catalog-empty" class="empty-state hidden" role="status">
+        <h3>No challenges match your filters</h3>
+        <p>Try clearing your search query or switching language and difficulty filters.</p>
+        <button type="button" class="btn btn-secondary" id="catalog-reset-filters">Reset Filters</button>
+      </section>
+    </main>
+  </div>
+
+  <!-- =========================================================
+       VIEW 2: MULTI-FILE IDE WORKSPACE
+       ========================================================= -->
+  <div id="workspace-view" class="workspace-view hidden">
+    <!-- Top Workspace Bar (48px) -->
+    <header class="ide-header">
+      <div class="ide-header-left">
+        <button type="button" class="ghost-btn" id="btn-back-catalog" title="Return to Challenge Catalog">
+          ← Catalog
+        </button>
+        <span class="header-divider" aria-hidden="true"></span>
+        <button type="button" class="icon-btn" id="btn-toggle-sidebar" title="Toggle Sidebar (Ctrl+B)" aria-label="Toggle sidebar">
+          ◧
+        </button>
+        <div class="challenge-crumb">
+          <span id="ws-challenge-slug" class="mono-slug">py-order-leak</span>
+          <span id="ws-difficulty-pill" class="pill pill-hard">HARD</span>
+          <span id="ws-language-pill" class="pill pill-neutral">Python</span>
+        </div>
+      </div>
+
+      <div class="ide-header-center">
+        <div id="ws-oa-timer" class="oa-timer hidden" title="B2B OA Remaining Time">
+          <span class="timer-dot"></span>
+          <span id="ws-oa-timer-text">35:00</span>
+        </div>
+
+        <div id="ws-sync-pill" class="sync-pill sync-idle" role="status" aria-live="polite">
+          <span class="sync-dot"></span>
+          <span id="ws-sync-text">Synced · Baseline</span>
+        </div>
+
+        <div class="segmented segmented-compact" role="group" aria-label="Editor View Mode">
+          <button type="button" class="seg-btn active" id="btn-view-code" data-view="code">Code</button>
+          <button type="button" class="seg-btn" id="btn-view-diff" data-view="diff">
+            Diff <span id="ws-diff-count-badge" class="count-badge hidden">0</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="ide-header-right">
+        <span id="ws-session-badge" class="pill pill-neutral hidden">SUBMITTED</span>
+
+        <button type="button" class="icon-btn" id="ws-theme-toggle" title="Toggle Dark/Light Theme" aria-label="Toggle color theme">
+          <span class="theme-icon">☀</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="btn-run-tests" title="Run Public Tests (Ctrl/Cmd + Enter)">
+          <span class="btn-spinner hidden" aria-hidden="true"></span>
+          <span class="btn-label">▶ Run Tests</span>
+        </button>
+
+        <button type="button" class="btn btn-submit" id="btn-submit-solution">
+          <span class="btn-spinner hidden" aria-hidden="true"></span>
+          <span class="btn-label">Submit</span>
+        </button>
+
+        <button type="button" class="icon-btn coach-slot-btn" id="btn-toggle-coach-slot" title="Phase 2: Socratic AI Coach Slot (Preview)">
+          ◨
+        </button>
+      </div>
+    </header>
+
+    <!-- Post-Submit Verdict Banner -->
+    <div id="ws-submitted-banner" class="submitted-banner hidden" role="status">
+      <div class="submitted-banner-left">
+        <strong id="ws-submitted-title">Session Submitted</strong>
+        <span id="ws-submitted-meta"></span>
+      </div>
+      <div class="submitted-banner-right">
+        <span class="pill pill-neutral">Read-Only Lock</span>
+        <button type="button" class="btn btn-xs btn-warning" id="btn-start-fresh-session">Start New Attempt</button>
+      </div>
+    </div>
+
+    <!-- Loading Skeleton Overlay (for UX Review) -->
+    <div id="ws-loading-skeleton" class="loading-skeleton hidden" aria-busy="true" aria-label="Loading workspace">
+      <div class="skel-sidebar">
+        <div class="skel-bar w-60"></div>
+        <div class="skel-bar w-80"></div>
+        <div class="skel-bar w-70"></div>
+        <div class="skel-bar w-50"></div>
+        <div class="skel-bar w-85"></div>
+      </div>
+      <div class="skel-editor">
+        <div class="skel-tabs">
+          <div class="skel-bar w-20"></div>
+          <div class="skel-bar w-20"></div>
+        </div>
+        <div class="skel-lines">
+          <div class="skel-bar w-45"></div>
+          <div class="skel-bar w-70"></div>
+          <div class="skel-bar w-60"></div>
+          <div class="skel-bar w-80"></div>
+          <div class="skel-bar w-50"></div>
+          <div class="skel-bar w-65"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Workbench Body -->
+    <div id="ws-body" class="ide-body">
+      <!-- Left Sidebar -->
+      <aside id="ws-sidebar" class="ide-sidebar">
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" class="panel-tab active" role="tab" aria-selected="true" data-sidebar-tab="files">
+            Files <span id="sidebar-dirty-badge" class="dirty-pill hidden">0</span>
+          </button>
+          <button type="button" class="panel-tab" role="tab" aria-selected="false" data-sidebar-tab="brief">
+            Brief
+          </button>
+        </div>
+
+        <!-- Files Panel -->
+        <div id="sidebar-panel-files" class="sidebar-panel">
+          <div id="file-tree-container" class="file-tree" role="tree" aria-label="Repository files"></div>
+          <div class="sidebar-footer">
+            <div class="diff-stat-row">
+              <span id="sidebar-diff-stat" class="mono-subtle">No local changes</span>
+            </div>
+            <div class="sidebar-footer-actions">
+              <button type="button" class="btn btn-xs btn-neutral" id="btn-revert-file" disabled>Revert File</button>
+              <button type="button" class="btn btn-xs btn-danger" id="btn-revert-all" disabled>Revert All</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Problem Brief Panel -->
+        <div id="sidebar-panel-brief" class="sidebar-panel brief-panel hidden">
+          <h2 id="brief-title" class="brief-title"></h2>
+          <p id="brief-summary" class="brief-text"></p>
+
+          <h3 class="brief-heading">Observed Symptoms</h3>
+          <ul id="brief-symptoms" class="brief-list"></ul>
+
+          <h3 class="brief-heading">Constraints</h3>
+          <ul id="brief-constraints" class="brief-list"></ul>
+
+          <h3 class="brief-heading">Protected Paths</h3>
+          <div id="brief-protected" class="chip-wrap"></div>
+        </div>
+      </aside>
+
+      <!-- Vertical Resize Handle -->
+      <div id="sidebar-resizer" class="resizer-v" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
+
+      <!-- Center Column: Editor + Bottom Console -->
+      <div class="ide-center">
+        <!-- Editor Area -->
+        <section class="editor-stage" aria-label="Code editor">
+          <div class="editor-tabbar">
+            <div id="editor-tabs" class="tabs-scroll" role="tablist"></div>
+            <div class="editor-breadcrumb-wrap">
+              <span id="editor-breadcrumb" class="breadcrumb"></span>
+            </div>
+          </div>
+
+          <div id="editor-readonly-banner" class="readonly-banner hidden" role="note">
+            <span class="lock-icon" aria-hidden="true">🔒</span>
+            <span id="editor-readonly-text">Read-only file — protected by challenge policy.</span>
+          </div>
+
+          <!-- Code View -->
+          <div id="editor-code-pane" class="code-pane">
+            <div id="editor-gutter" class="code-gutter" aria-hidden="true"></div>
+            <div class="code-editor-wrap">
+              <pre id="code-highlight" class="code-highlight" aria-hidden="true"><code id="code-highlight-code"></code></pre>
+              <textarea
+                id="code-textarea"
+                class="code-textarea"
+                spellcheck="false"
+                autocomplete="off"
+                autocapitalize="off"
+                aria-label="Source code editor"
+              ></textarea>
+            </div>
+          </div>
+
+          <!-- Side-by-Side Diff View -->
+          <div id="editor-diff-pane" class="diff-pane hidden">
+            <div class="diff-pane-bar">
+              <div class="diff-pane-meta">
+                <span>Side-by-Side Diff</span>
+                <span class="mono-subtle">Baseline (HEAD) → Working Copy</span>
+              </div>
+              <div class="diff-pane-controls">
+                <label class="sr-only" for="diff-file-select">Select modified file</label>
+                <select id="diff-file-select" class="select-input select-compact"></select>
+              </div>
+            </div>
+            <div id="diff-empty" class="diff-empty hidden">
+              <p>No modifications in this file yet. Edit a source file or load the canonical fix from the UX Scenarios bar.</p>
+            </div>
+            <div id="diff-table-wrap" class="diff-table-wrap">
+              <table class="diff-table" aria-label="Side by side diff">
+                <thead>
+                  <tr>
+                    <th class="col-num">#</th>
+                    <th class="col-code">Baseline (HEAD)</th>
+                    <th class="col-num">#</th>
+                    <th class="col-code">Working Copy</th>
+                  </tr>
+                </thead>
+                <tbody id="diff-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Editor Status Strip -->
+          <div class="editor-statusbar">
+            <div class="status-left">
+              <span id="status-cursor">Ln 1, Col 1</span>
+              <span class="sep">·</span>
+              <span id="status-lang">Python</span>
+              <span class="sep">·</span>
+              <span>UTF-8</span>
+            </div>
+            <div class="status-right">
+              <span id="status-shortcuts">Ctrl/Cmd+Enter: Run</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Horizontal Resize Handle -->
+        <div id="console-resizer" class="resizer-h" role="separator" aria-orientation="horizontal" aria-label="Resize console"></div>
+
+        <!-- Bottom Execution Console & Telemetry Drawer -->
+        <section id="ws-console" class="ide-console" aria-label="Execution console and telemetry">
+          <div class="console-header">
+            <div class="console-header-left">
+              <span id="console-status-pill" class="pill pill-neutral">READY</span>
+              <span id="console-counts" class="console-counts">Run tests to see results</span>
+              <div id="console-telemetry" class="telemetry-pills hidden">
+                <span class="metric-chip" title="cgroups v2 memory.peak">RAM <strong id="metric-ram">—</strong></span>
+                <span class="metric-chip" title="wait4() rusage user+sys">CPU <strong id="metric-cpu">—</strong></span>
+                <span id="metric-truncated" class="pill pill-warn hidden">64 KB TRUNCATED</span>
+              </div>
+            </div>
+
+            <div class="console-header-right">
+              <div class="console-tabs" role="tablist">
+                <button type="button" class="panel-tab active" role="tab" aria-selected="true" data-console-tab="output">
+                  Test Output
+                </button>
+                <button type="button" class="panel-tab" role="tab" aria-selected="false" data-console-tab="ast">
+                  AST Audit <span id="ast-violation-dot" class="violation-dot hidden">!</span>
+                </button>
+                <button type="button" class="panel-tab" role="tab" aria-selected="false" data-console-tab="history">
+                  History <span id="history-count-badge" class="count-badge">0</span>
+                </button>
+              </div>
+              <button type="button" class="icon-btn" id="btn-toggle-console" title="Collapse/Expand Console" aria-label="Toggle console">
+                ⌄
+              </button>
+            </div>
+          </div>
+
+          <div id="console-body" class="console-body">
+            <!-- Accessible Error Alert -->
+            <div id="console-error-alert" class="alert-banner hidden" role="alert">
+              <div class="alert-content">
+                <strong id="console-error-title">Execution Error</strong>
+                <span id="console-error-msg"></span>
+              </div>
+              <button type="button" class="btn btn-xs btn-ghost" id="btn-dismiss-error">Dismiss</button>
+            </div>
+
+            <!-- Tab 1: Test Output -->
+            <div id="console-panel-output" class="console-panel">
+              <pre id="console-stdout" class="terminal-output">Ready. Click "Run Tests" (Ctrl/Cmd + Enter) to execute public tests inside an isolated --network none sandbox.</pre>
+              <pre id="console-stderr" class="terminal-stderr hidden"></pre>
+            </div>
+
+            <!-- Tab 2: AST Structural Audit -->
+            <div id="console-panel-ast" class="console-panel hidden">
+              <div id="ast-banned-alert" class="alert-banner alert-danger hidden" role="alert">
+                <div>
+                  <strong>Gate 2 AST Violation — Blocked Before Execution</strong>
+                  <p id="ast-banned-list" class="mono-subtle"></p>
+                </div>
+              </div>
+
+              <div class="ast-grid">
+                <div class="ast-card">
+                  <span class="ast-label">Modified Functions</span>
+                  <div id="ast-functions" class="chip-wrap"><span class="muted">None</span></div>
+                </div>
+                <div class="ast-card">
+                  <span class="ast-label">Modified Classes</span>
+                  <div id="ast-classes" class="chip-wrap"><span class="muted">None</span></div>
+                </div>
+                <div class="ast-card ast-metrics-card">
+                  <div>
+                    <span class="ast-label">Complexity Δ</span>
+                    <div id="ast-complexity" class="ast-metric-value">0</div>
+                  </div>
+                  <div>
+                    <span class="ast-label">LOC Δ</span>
+                    <div id="ast-loc" class="ast-metric-value">0</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="ast-diff-section">
+                <span class="ast-label">Comment-Stripped Sanitized Diff (Anti-Spoofing Preview)</span>
+                <pre id="ast-sanitized-diff" class="terminal-output terminal-compact">No structural diff yet.</pre>
+              </div>
+            </div>
+
+            <!-- Tab 3: Run History -->
+            <div id="console-panel-history" class="console-panel hidden">
+              <div id="history-list" class="history-list">
+                <p class="muted">No runs recorded in this session yet.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Optional Right-Edge Phase 2 Coach Placeholder Drawer (Collapsed by default) -->
+      <aside id="ws-coach-slot" class="coach-slot hidden" aria-label="Future Phase 2 AI Coach Slot">
+        <div class="coach-slot-header">
+          <span>Socratic Coach</span>
+          <span class="pill pill-neutral">Phase 2</span>
+          <button type="button" class="icon-btn" id="btn-close-coach-slot" aria-label="Close slot">×</button>
+        </div>
+        <div class="coach-slot-body">
+          <p class="muted">
+            Reserved layout slot for Phase 2 Socratic Mentor (B2C) / Simulated Stakeholder (B2B).
+            Not active in this prototype.
+          </p>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       SUBMIT CONFIRMATION MODAL
+       ========================================================= -->
+  <div id="submit-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="submit-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="submit-modal-title">Submit Solution for Final Evaluation?</h2>
+        <button type="button" class="icon-btn" id="btn-modal-close" aria-label="Close modal">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Submitting runs both <strong>public</strong> and <strong>hidden regression tests</strong> under strict cgroups v2 limits and permanently locks this session as read-only.
+        </p>
+        <div class="modal-summary-box">
+          <div class="modal-summary-row">
+            <span class="muted">Diff Summary</span>
+            <strong id="modal-diff-summary">No changes</strong>
+          </div>
+          <div id="modal-modified-files" class="chip-wrap"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="btn-modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-submit" id="btn-modal-confirm">Confirm Submit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       PROTOTYPE-ONLY UX SCENARIO SWITCHER (Bottom-Right Floating)
+       ========================================================= -->
+  <div id="proto-switcher" class="proto-switcher">
+    <button type="button" class="proto-toggle" id="proto-switcher-toggle" aria-expanded="false">
+      <span class="proto-dot"></span> UX Scenarios
+    </button>
+    <div id="proto-menu" class="proto-menu hidden">
+      <div class="proto-menu-title">Prototype State Simulator</div>
+      <div class="proto-btn-grid">
+        <button type="button" class="proto-btn proto-btn-accent" data-scenario="apply-fix">Apply Canonical Fix</button>
+        <button type="button" class="proto-btn" data-scenario="public-pass">Public Pass (1/1)</button>
+        <button type="button" class="proto-btn" data-scenario="hidden-fail">Hidden Fail (Leak)</button>
+        <button type="button" class="proto-btn" data-scenario="ast-violation">AST Violation</button>
+        <button type="button" class="proto-btn" data-scenario="timeout">Timeout (TLE)</button>
+        <button type="button" class="proto-btn" data-scenario="oom">OOM (MLE)</button>
+        <button type="button" class="proto-btn" data-scenario="rate-limit">Rate Limit (429)</button>
+        <button type="button" class="proto-btn" data-scenario="pool-busy">Pool Busy (503)</button>
+        <button type="button" class="proto-btn" data-scenario="sync-error">Sync Error</button>
+        <button type="button" class="proto-btn" data-scenario="loading">Toggle Skeleton</button>
+        <button type="button" class="proto-btn proto-btn-full proto-btn-danger" data-scenario="reset">Reset Baseline Session</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
