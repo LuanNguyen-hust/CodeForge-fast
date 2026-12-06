@@ -1,0 +1,200 @@
+import type * as Monaco from 'monaco-editor';
+
+export const CODEFORGE_DARK_THEME_NAME = 'codeforge-dark';
+export const CODEFORGE_LIGHT_THEME_NAME = 'codeforge-light';
+
+export const CODEFORGE_DARK_THEME: Monaco.editor.IStandaloneThemeData = {
+  base: 'vs-dark',
+  inherit: true,
+  rules: [
+    { token: 'comment', foreground: '6b6b6b' },
+    { token: 'keyword', foreground: 'c297e6' },
+    { token: 'keyword.control', foreground: 'c297e6' },
+    { token: 'storage', foreground: 'c297e6' },
+    { token: 'storage.type', foreground: 'c297e6' },
+    { token: 'string', foreground: '5ec48e' },
+    { token: 'string.escape', foreground: '5ec48e' },
+    { token: 'string.quote', foreground: '5ec48e' },
+    { token: 'number', foreground: 'd89b6a' },
+    { token: 'number.hex', foreground: 'd89b6a' },
+    { token: 'number.float', foreground: 'd89b6a' },
+    { token: 'constant', foreground: 'd89b6a' },
+    { token: 'constant.numeric', foreground: 'd89b6a' },
+    { token: 'constant.language', foreground: 'd89b6a' },
+    { token: 'entity.name.function', foreground: '7db0d4' },
+    { token: 'support.function', foreground: '7db0d4' },
+    { token: 'identifier.function', foreground: '7db0d4' },
+    { token: 'type', foreground: 'dfb25e' },
+    { token: 'type.identifier', foreground: 'dfb25e' },
+    { token: 'entity.name.type', foreground: 'dfb25e' },
+    { token: 'entity.name.class', foreground: 'dfb25e' },
+    { token: 'class', foreground: 'dfb25e' },
+    { token: 'meta.decorator', foreground: 'e07b81' },
+    { token: 'annotation', foreground: 'e07b81' },
+    { token: 'tag', foreground: 'e07b81' },
+    { token: 'preprocessor', foreground: 'e07b81' },
+    { token: 'keyword.directive', foreground: 'e07b81' },
+    { token: 'variable', foreground: 'a6c4d4' },
+    { token: 'variable.predefined', foreground: 'a6c4d4' },
+    { token: 'property', foreground: 'a6c4d4' },
+    { token: 'attribute.name', foreground: 'a6c4d4' },
+    { token: 'key', foreground: 'a6c4d4' },
+    { token: 'operator', foreground: '9a9a9a' },
+    { token: 'delimiter', foreground: '9a9a9a' },
+  ],
+  colors: {
+    'editor.background': '#0d0d0d',
+    'editor.foreground': '#ededed',
+    'editorGutter.background': '#111111',
+    'editorLineNumber.foreground': '#737373',
+    'editorLineNumber.activeForeground': '#ededed',
+    'editor.lineHighlightBackground': '#212121',
+    'editor.lineHighlightBorder': '#00000000',
+    'editor.selectionBackground': '#ffffff24',
+    'editor.inactiveSelectionBackground': '#ffffff14',
+    'editorCursor.foreground': '#ededed',
+    'editorIndentGuide.background1': '#242424',
+    'editorIndentGuide.activeBackground1': '#383838',
+    'editorWidget.background': '#181818',
+    'editorWidget.border': '#383838',
+    'diffEditor.insertedTextBackground': '#5ec48e14',
+    'diffEditor.insertedLineBackground': '#5ec48e14',
+    'diffEditor.removedTextBackground': '#e07b8117',
+    'diffEditor.removedLineBackground': '#e07b8117',
+    'diffEditorGutter.insertedLineBackground': '#5ec48e24',
+    'diffEditorGutter.removedLineBackground': '#e07b8129',
+    'scrollbarSlider.background': '#2b2b2b',
+    'scrollbarSlider.hoverBackground': '#424242',
+    'scrollbarSlider.activeBackground': '#575757',
+    focusBorder: '#a3a3a3',
+  },
+};
+
+export const CODEFORGE_LIGHT_THEME: Monaco.editor.IStandaloneThemeData = {
+  base: 'vs',
+  inherit: true,
+  rules: [
+    { token: 'comment', foreground: '767676' },
+    { token: 'keyword', foreground: '7e22ce' },
+    { token: 'keyword.control', foreground: '7e22ce' },
+    { token: 'storage', foreground: '7e22ce' },
+    { token: 'storage.type', foreground: '7e22ce' },
+    { token: 'string', foreground: '058a4b' },
+    { token: 'string.escape', foreground: '058a4b' },
+    { token: 'string.quote', foreground: '058a4b' },
+    { token: 'number', foreground: 'c2410c' },
+    { token: 'number.hex', foreground: 'c2410c' },
+    { token: 'number.float', foreground: 'c2410c' },
+    { token: 'constant', foreground: 'c2410c' },
+    { token: 'constant.numeric', foreground: 'c2410c' },
+    { token: 'constant.language', foreground: 'c2410c' },
+    { token: 'entity.name.function', foreground: '0369a1' },
+    { token: 'support.function', foreground: '0369a1' },
+    { token: 'identifier.function', foreground: '0369a1' },
+    { token: 'type', foreground: 'b86200' },
+    { token: 'type.identifier', foreground: 'b86200' },
+    { token: 'entity.name.type', foreground: 'b86200' },
+    { token: 'entity.name.class', foreground: 'b86200' },
+    { token: 'class', foreground: 'b86200' },
+    { token: 'meta.decorator', foreground: 'd92638' },
+    { token: 'annotation', foreground: 'd92638' },
+    { token: 'tag', foreground: 'd92638' },
+    { token: 'preprocessor', foreground: 'd92638' },
+    { token: 'keyword.directive', foreground: 'd92638' },
+    { token: 'variable', foreground: '0f766e' },
+    { token: 'variable.predefined', foreground: '0f766e' },
+    { token: 'property', foreground: '0f766e' },
+    { token: 'attribute.name', foreground: '0f766e' },
+    { token: 'key', foreground: '0f766e' },
+    { token: 'operator', foreground: '595959' },
+    { token: 'delimiter', foreground: '595959' },
+  ],
+  colors: {
+    'editor.background': '#f5f5f5',
+    'editor.foreground': '#171717',
+    'editorGutter.background': '#ededed',
+    'editorLineNumber.foreground': '#707070',
+    'editorLineNumber.activeForeground': '#171717',
+    'editor.lineHighlightBackground': '#dedede',
+    'editor.lineHighlightBorder': '#00000000',
+    'editor.selectionBackground': '#0000001f',
+    'editor.inactiveSelectionBackground': '#00000010',
+    'editorCursor.foreground': '#171717',
+    'editorIndentGuide.background1': '#d6d6d6',
+    'editorIndentGuide.activeBackground1': '#bdbdbd',
+    'editorWidget.background': '#e6e6e6',
+    'editorWidget.border': '#bdbdbd',
+    'diffEditor.insertedTextBackground': '#058a4b1a',
+    'diffEditor.insertedLineBackground': '#058a4b1a',
+    'diffEditor.removedTextBackground': '#d926381a',
+    'diffEditor.removedLineBackground': '#d926381a',
+    'diffEditorGutter.insertedLineBackground': '#058a4b2e',
+    'diffEditorGutter.removedLineBackground': '#d926382e',
+    'scrollbarSlider.background': '#c4c4c4',
+    'scrollbarSlider.hoverBackground': '#a3a3a3',
+    'scrollbarSlider.activeBackground': '#7d7d7d',
+    focusBorder: '#4a4a4a',
+  },
+};
+
+export const CODEFORGE_EDITOR_OPTIONS: Monaco.editor.IStandaloneEditorConstructionOptions = {
+  fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+  fontSize: 13,
+  lineHeight: 21,
+  tabSize: 4,
+  insertSpaces: true,
+  renderLineHighlight: 'gutter',
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  automaticLayout: true,
+  lineNumbersMinChars: 4,
+  glyphMargin: false,
+  padding: { top: 12, bottom: 24 },
+  scrollbar: {
+    verticalScrollbarSize: 10,
+    horizontalScrollbarSize: 10,
+    useShadows: false,
+  },
+  overviewRulerBorder: false,
+  hideCursorInOverviewRuler: true,
+};
+
+export const CODEFORGE_DIFF_EDITOR_OPTIONS: Monaco.editor.IDiffEditorConstructionOptions = {
+  fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+  fontSize: 13,
+  lineHeight: 21,
+  renderSideBySide: true,
+  readOnly: true,
+  originalEditable: false,
+  enableSplitViewResizing: true,
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  automaticLayout: true,
+  lineNumbersMinChars: 4,
+  glyphMargin: false,
+  padding: { top: 12, bottom: 24 },
+  scrollbar: {
+    verticalScrollbarSize: 10,
+    horizontalScrollbarSize: 10,
+    useShadows: false,
+  },
+  overviewRulerBorder: false,
+  hideCursorInOverviewRuler: true,
+};
+
+export interface IThemeDefinableMonaco {
+  editor: {
+    defineTheme(themeName: string, themeData: Monaco.editor.IStandaloneThemeData): void;
+  };
+}
+
+const registeredInstances = new WeakSet<object>();
+
+export function registerCodeForgeMonacoThemes(monaco: IThemeDefinableMonaco): void {
+  if (registeredInstances.has(monaco)) {
+    return;
+  }
+  monaco.editor.defineTheme(CODEFORGE_DARK_THEME_NAME, CODEFORGE_DARK_THEME);
+  monaco.editor.defineTheme(CODEFORGE_LIGHT_THEME_NAME, CODEFORGE_LIGHT_THEME);
+  registeredInstances.add(monaco);
+}

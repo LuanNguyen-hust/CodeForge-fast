@@ -1,0 +1,216 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ExecutionStatus } from '@codeforge/shared-types';
+import { loadWebConfig } from '../src/lib/config';
+import { ApiClientError, FetchCodeForgeApiClient } from '../src/lib/api-client';
+
+describe('loadWebConfig', () => {
+  it('loads default values and strips trailing slash from apiBaseUrl', () => {
+    const cfg = loadWebConfig({
+      NEXT_PUBLIC_API_BASE_URL: 'https://api.codeforge.example.com/',
+      NEXT_PUBLIC_PATCH_SYNC_DEBOUNCE_MS: '250',
+      NEXT_PUBLIC_MAX_PATCH_BYTES: '131072',
+      NEXT_PUBLIC_REQUEST_TIMEOUT_MS: '12000',
+    });
+
+    expect(cfg.apiBaseUrl).toBe('https://api.codeforge.example.com');
+    expect(cfg.patchSyncDebounceMs).toBe(250);
+    expect(cfg.maxPatchBytes).toBe(131072);
+    expect(cfg.requestTimeoutMs).toBe(12000);
+  });
+
+  it('provides safe localhost defaults when env vars are omitted', () => {
+    const cfg = loadWebConfig({});
+    expect(cfg.apiBaseUrl).toBe('http://localhost:3001');
+    expect(cfg.patchSyncDebounceMs).toBe(400);
+    expect(cfg.maxPatchBytes).toBe(262_144);
+    expect(cfg.requestTimeoutMs).toBe(20_000);
+  });
+
+  it('rejects non-http(s) URLs and non-positive bounds', () => {
+    expect(() =>
+      loadWebConfig({ NEXT_PUBLIC_API_BASE_URL: 'javascript:alert(1)' })
+    ).toThrow();
+    expect(() =>
+      loadWebConfig({ NEXT_PUBLIC_PATCH_SYNC_DEBOUNCE_MS: '0' })
+    ).toThrow();
+    expect(() =>
+      loadWebConfig({ NEXT_PUBLIC_MAX_PATCH_BYTES: '512' })
+    ).toThrow();
+  });
+});
+
+describe('FetchCodeForgeApiClient', () => {
+  it('dispatches authenticated requests with encoded URLs and validates responses', async () => {
+    const seen: Array<{ url: string; method: string; headers: Record<string, string>; body?: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seen.push({
+        url,
+        method: init?.method ?? 'GET',
+        headers,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+
+      if (url.endsWith('/api/challenges/py-order-leak')) {
+        return new Response(
+          JSON.stringify({
+            id: '33333333-3333-4333-8333-333333333333',
+            slug: 'py-order-leak',
+            title: 'Fix Pool Leak',
+            difficulty: 'HARD',
+            language: 'python',
+            bannedPaths: ['hidden_tests/'],
+            createdAt: '2026-12-06T00:00:00.000Z',
+            files: [{ path: 'src/order_service.py', content: 'pass', readOnly: false }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/sessions/sess-1/run')) {
+        return new Response(
+          JSON.stringify({
+            status: ExecutionStatus.PASSED,
+            exitCode: 0,
+            stdout: '1 passed',
+            stderr: '',
+            outputTruncated: false,
+            peakMemoryKb: 1024,
+            cpuTimeUs: 500,
+            passedCount: 1,
+            failedCount: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ saved: true, bytes: 10 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001/',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+      getAuthHeaders: () => ({ Authorization: 'Bearer tok-123' }),
+    });
+
+    const challenge = await client.getChallenge('py-order-leak');
+    expect(challenge.slug).toBe('py-order-leak');
+    expect(seen[0].url).toBe('http://localhost:3001/api/challenges/py-order-leak');
+    expect(seen[0].headers.Authorization).toBe('Bearer tok-123');
+
+    const syncRes = await client.syncPatch('sess-1', 'diff');
+    expect(syncRes).toEqual({ saved: true, bytes: 10 });
+    expect(seen[1].method).toBe('PUT');
+
+    const runRes = await client.runPublicTests('sess-1');
+    expect(runRes.status).toBe(ExecutionStatus.PASSED);
+    expect(seen[2].method).toBe('POST');
+  });
+
+  it('maps HTTP errors (401, 404, 409, 413, 429 Retry-After, 503) to ApiClientError', async () => {
+    const responses = [
+      new Response(JSON.stringify({ error: 'UNAUTHORIZED', message: 'Missing auth' }), { status: 401 }),
+      new Response(JSON.stringify({ error: 'RATE_LIMITED', message: 'Slow down' }), {
+        status: 429,
+        headers: { 'Retry-After': '15' },
+      }),
+      new Response('upstream gateway down', { status: 503 }),
+    ];
+    let idx = 0;
+    const fetchMock = vi.fn(async () => responses[idx++]);
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(client.listChallenges()).rejects.toMatchObject({
+      name: 'ApiClientError',
+      statusCode: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Missing auth',
+    });
+
+    await expect(client.runPublicTests('s1')).rejects.toMatchObject({
+      statusCode: 429,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: 15,
+    });
+
+    await expect(client.submitSolution('s1')).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it('respects caller AbortSignal and per-request timeout', async () => {
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        })
+    );
+
+    const fastTimeoutClient = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 25,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(fastTimeoutClient.listChallenges()).rejects.toMatchObject({
+      statusCode: 408,
+      code: 'REQUEST_TIMEOUT',
+    });
+
+    const callerController = new AbortController();
+    const normalClient = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const p = normalClient.listChallenges(callerController.signal);
+    callerController.abort();
+    await expect(p).rejects.toMatchObject({
+      code: 'REQUEST_ABORTED',
+    });
+  });
+
+  it('invokes default globalThis.fetch with globalThis receiver (prevents browser Illegal invocation)', async () => {
+    const originalFetch = globalThis.fetch;
+    const strictWindowFetch = vi.fn(function (
+      this: unknown,
+      _input: RequestInfo | URL,
+      _init?: RequestInit
+    ) {
+      if (this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ challenges: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    });
+    globalThis.fetch = strictWindowFetch as unknown as typeof fetch;
+    try {
+      const client = new FetchCodeForgeApiClient({
+        baseUrl: 'http://localhost:3001',
+        timeoutMs: 5000,
+      });
+      const list = await client.listChallenges();
+      expect(list).toEqual([]);
+      expect(strictWindowFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

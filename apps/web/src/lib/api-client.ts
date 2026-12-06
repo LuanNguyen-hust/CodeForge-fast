@@ -1,0 +1,350 @@
+import { z } from 'zod';
+import {
+  ExecutionStatus,
+  type ChallengeDetail,
+  type ChallengeSummary,
+  type ExecutionResponse,
+  type SessionMode,
+  type SessionSummary,
+  type SubmitSolutionResponse,
+} from '@codeforge/shared-types';
+
+export class ApiClientError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly retryAfterSeconds?: number;
+
+  constructor(
+    statusCode: number,
+    code: string,
+    message: string,
+    retryAfterSeconds?: number
+  ) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export interface CreateSessionRequest {
+  challengeSlug: string;
+  mode: SessionMode;
+  oaAssessmentId?: string | null;
+}
+
+export interface SyncPatchResponse {
+  saved: boolean;
+  bytes: number;
+}
+
+export interface ICodeForgeApiClient {
+  listChallenges(signal?: AbortSignal): Promise<ChallengeSummary[]>;
+  getChallenge(slug: string, signal?: AbortSignal): Promise<ChallengeDetail>;
+  createSession(input: CreateSessionRequest, signal?: AbortSignal): Promise<SessionSummary>;
+  getSession(sessionId: string, signal?: AbortSignal): Promise<SessionSummary>;
+  syncPatch(
+    sessionId: string,
+    gitPatch: string,
+    signal?: AbortSignal
+  ): Promise<SyncPatchResponse>;
+  runPublicTests(
+    sessionId: string,
+    inlinePatch?: string,
+    signal?: AbortSignal
+  ): Promise<ExecutionResponse>;
+  submitSolution(
+    sessionId: string,
+    inlinePatch?: string,
+    signal?: AbortSignal
+  ): Promise<SubmitSolutionResponse>;
+}
+
+const ErrorEnvelopeSchema = z.object({
+  error: z.string().optional(),
+  message: z.string().optional(),
+});
+
+const ChallengeSummarySchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  title: z.string(),
+  difficulty: z.enum(['MEDIUM', 'HARD', 'STAFF']),
+  language: z.string(),
+  bannedPaths: z.array(z.string()),
+  createdAt: z.string(),
+});
+
+const ChallengeDetailSchema = ChallengeSummarySchema.extend({
+  files: z.array(
+    z.object({
+      path: z.string(),
+      content: z.string(),
+      readOnly: z.boolean(),
+    })
+  ),
+});
+
+const SessionSummarySchema = z.object({
+  id: z.string(),
+  userId: z.string(),
+  challengeId: z.string(),
+  challengeSlug: z.string(),
+  mode: z.enum(['B2C_TRAIN', 'B2B_OA']),
+  oaAssessmentId: z.string().nullable(),
+  status: z.enum(['ACTIVE', 'SUBMITTED', 'GRADED']),
+  lastFlushedSeqId: z.number().int(),
+  startedAt: z.string(),
+  submittedAt: z.string().nullable(),
+  currentPatch: z.string().optional(),
+});
+
+const AstSummarySchema = z.object({
+  modifiedFunctions: z.array(z.string()),
+  modifiedClasses: z.array(z.string()),
+  complexityDelta: z.number().int(),
+  locDelta: z.number().int().optional(),
+  bannedViolations: z.array(z.string()),
+  sanitizedDiff: z.string(),
+});
+
+const ExecutionResponseSchema = z.object({
+  status: z.nativeEnum(ExecutionStatus),
+  exitCode: z.number().int(),
+  stdout: z.string(),
+  stderr: z.string(),
+  outputTruncated: z.boolean(),
+  peakMemoryKb: z.number(),
+  cpuTimeUs: z.number(),
+  passedCount: z.number().int(),
+  failedCount: z.number().int(),
+  astSummary: AstSummarySchema.optional(),
+});
+
+const SubmissionRecordSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  executionStatus: z.nativeEnum(ExecutionStatus),
+  deterministicPass: z.boolean(),
+  publicTestsPassed: z.number().int(),
+  hiddenTestsPassed: z.number().int(),
+  peakMemoryKb: z.number(),
+  cpuTimeUs: z.number(),
+  astDiffSummary: AstSummarySchema,
+  createdAt: z.string(),
+});
+
+const SubmitSolutionResponseSchema = z.object({
+  submission: SubmissionRecordSchema,
+  execution: ExecutionResponseSchema,
+});
+
+const ListChallengesResponseSchema = z.object({
+  challenges: z.array(ChallengeSummarySchema),
+});
+
+const SyncPatchResponseSchema = z.object({
+  saved: z.boolean(),
+  bytes: z.number().int().nonnegative(),
+});
+
+export interface FetchApiClientOptions {
+  baseUrl: string;
+  timeoutMs: number;
+  fetchFn?: typeof fetch;
+  getAuthHeaders?: () => Record<string, string>;
+}
+
+export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
+  private readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly fetchFn: typeof fetch;
+  private readonly getAuthHeaders: () => Record<string, string>;
+
+  constructor(options: FetchApiClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.timeoutMs = options.timeoutMs;
+    const providedFetch = options.fetchFn;
+    this.fetchFn =
+      !providedFetch || providedFetch === globalThis.fetch
+        ? (input, init) => globalThis.fetch(input, init)
+        : providedFetch;
+    this.getAuthHeaders = options.getAuthHeaders ?? (() => ({}));
+  }
+
+  async listChallenges(signal?: AbortSignal): Promise<ChallengeSummary[]> {
+    const data = await this.requestJson('/api/challenges', { method: 'GET' }, signal);
+    return ListChallengesResponseSchema.parse(data).challenges;
+  }
+
+  async getChallenge(slug: string, signal?: AbortSignal): Promise<ChallengeDetail> {
+    const data = await this.requestJson(
+      `/api/challenges/${encodeURIComponent(slug)}`,
+      { method: 'GET' },
+      signal
+    );
+    return ChallengeDetailSchema.parse(data);
+  }
+
+  async createSession(
+    input: CreateSessionRequest,
+    signal?: AbortSignal
+  ): Promise<SessionSummary> {
+    const data = await this.requestJson(
+      '/api/sessions',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      signal
+    );
+    return SessionSummarySchema.parse(data);
+  }
+
+  async getSession(sessionId: string, signal?: AbortSignal): Promise<SessionSummary> {
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'GET' },
+      signal
+    );
+    return SessionSummarySchema.parse(data);
+  }
+
+  async syncPatch(
+    sessionId: string,
+    gitPatch: string,
+    signal?: AbortSignal
+  ): Promise<SyncPatchResponse> {
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/patch`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ gitPatch }),
+      },
+      signal
+    );
+    return SyncPatchResponseSchema.parse(data);
+  }
+
+  async runPublicTests(
+    sessionId: string,
+    inlinePatch?: string,
+    signal?: AbortSignal
+  ): Promise<ExecutionResponse> {
+    const body = inlinePatch !== undefined ? { gitPatch: inlinePatch } : {};
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      signal
+    );
+    return ExecutionResponseSchema.parse(data);
+  }
+
+  async submitSolution(
+    sessionId: string,
+    inlinePatch?: string,
+    signal?: AbortSignal
+  ): Promise<SubmitSolutionResponse> {
+    const body = inlinePatch !== undefined ? { gitPatch: inlinePatch } : {};
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      signal
+    );
+    return SubmitSolutionResponseSchema.parse(data);
+  }
+
+  private async requestJson(
+    path: string,
+    init: RequestInit,
+    callerSignal?: AbortSignal
+  ): Promise<unknown> {
+    if (callerSignal?.aborted) {
+      throw new ApiClientError(0, 'REQUEST_ABORTED', 'Request aborted by caller');
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let abortedByCaller = false;
+
+    const onCallerAbort = () => {
+      abortedByCaller = true;
+      controller.abort();
+    };
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
+
+    try {
+      const headers: Record<string, string> = {
+        ...this.getAuthHeaders(),
+        ...(init.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      };
+
+      const response = await this.fetchFn(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+
+      const rawText = await response.text();
+      let parsedBody: unknown = undefined;
+      if (rawText.length > 0) {
+        try {
+          parsedBody = JSON.parse(rawText);
+        } catch {
+          parsedBody = rawText;
+        }
+      }
+
+      if (!response.ok) {
+        const retryHeader = response.headers.get('Retry-After');
+        const retryAfterSeconds =
+          retryHeader && /^\d+$/.test(retryHeader.trim())
+            ? Number.parseInt(retryHeader.trim(), 10)
+            : undefined;
+        const envelope = ErrorEnvelopeSchema.safeParse(parsedBody);
+        const code = envelope.success && envelope.data.error ? envelope.data.error : `HTTP_${response.status}`;
+        const message =
+          envelope.success && envelope.data.message
+            ? envelope.data.message
+            : response.statusText || `Request failed with status ${response.status}`;
+        throw new ApiClientError(response.status, code, message, retryAfterSeconds);
+      }
+
+      return parsedBody;
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        throw err;
+      }
+      if (abortedByCaller) {
+        throw new ApiClientError(0, 'REQUEST_ABORTED', 'Request aborted by caller');
+      }
+      if (timedOut) {
+        throw new ApiClientError(
+          408,
+          'REQUEST_TIMEOUT',
+          `Request timed out after ${this.timeoutMs}ms`
+        );
+      }
+      throw new ApiClientError(
+        0,
+        'NETWORK_ERROR',
+        err instanceof Error ? err.message : 'Network request failed'
+      );
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
