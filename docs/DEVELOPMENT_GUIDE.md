@@ -87,7 +87,7 @@ CodeForge/
 │   │   ├── prisma/schema.prisma       # Database schema (Challenges, Sessions, Telemetry)
 │   │   ├── src/index.ts               # API entry point & Prisma export
 │   │   └── package.json
-│   └── web/                           # Next.js 14+ Monaco IDE (Zone B web app)
+│   └── web/                           # Next.js 14+ Monaco IDE web app
 ├── challenges/                        # Seed repository challenges
 │   └── py-order-leak/                 # Challenge #1: Async Connection Pool Starvation
 │       ├── src/                       # Candidate source files (OrderService, DB pool)
@@ -99,9 +99,11 @@ CodeForge/
 ├── docs/
 │   ├── adr/                           # Architecture Decision Records
 │   │   ├── 0001-stateless-container-pool.md
-│   │   └── 0002-telemetry-storage-and-composite-indexing.md
+│   │   ├── 0002-telemetry-storage-and-composite-indexing.md
+│   │   └── 0003-subprocess-execution-posix-spawn-migration.md
 │   ├── PRD.md                         # Product Requirements Document
-│   ├── Prompt_init.md                 # Foundational Zone B prompt
+│   ├── PROGRESS.md                    # Living progress tracker & completed history
+│   ├── LESSONS_LEARNED.md             # Troubleshooting & engineering lessons log
 │   └── DEVELOPMENT_GUIDE.md           # This document
 ├── packages/
 │   └── shared-types/                  # Shared TypeScript interfaces & enums
