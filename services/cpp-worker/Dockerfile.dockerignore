@@ -1,0 +1,10 @@
+.git/
+node_modules/
+services/cpp-worker/build/
+pgdata/
+redisdata/
+apps/
+docs/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/

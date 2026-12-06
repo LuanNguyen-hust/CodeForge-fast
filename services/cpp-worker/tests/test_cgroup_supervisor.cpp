@@ -131,4 +131,78 @@ TEST_F(CgroupSupervisorFixture, EnforcesTimeoutAndKillsHangingProcess) {
     EXPECT_EQ(result.exit_code, 128 + SIGKILL);
 }
 
+TEST_F(CgroupSupervisorFixture, TracksOutputTruncationFlagAtExactBoundary) {
+    codeforge::ResourceLimits limits;
+    limits.max_output_bytes = 10;
+
+    codeforge::CgroupSupervisor supervisor(test_session_id_, limits, mock_cgroup_root_);
+    auto exact = supervisor.execute({"sh", "-c", "printf '1234567890'"});
+    EXPECT_EQ(exact.exit_code, 0);
+    EXPECT_EQ(exact.stdout_data, "1234567890");
+    EXPECT_FALSE(exact.output_truncated);
+
+    auto over = supervisor.execute({"sh", "-c", "printf '12345678901'"});
+    EXPECT_EQ(over.exit_code, 0);
+    EXPECT_EQ(over.stdout_data, "1234567890");
+    EXPECT_TRUE(over.output_truncated);
+}
+
+TEST_F(CgroupSupervisorFixture, RootlessFallbackExecutesWhenCgroupUnavailable) {
+    codeforge::ResourceLimits limits;
+    limits.require_cgroup = false;
+
+    codeforge::CgroupSupervisor supervisor(
+        test_session_id_, limits, "/proc/nonexistent_cf_cgroup");
+    EXPECT_FALSE(supervisor.is_cgroup_ready());
+
+    auto result = supervisor.execute({"python3", "-c", "print('rootless ok')"});
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_EQ(result.stdout_data, "rootless ok\n");
+    EXPECT_GT(result.peak_memory_bytes, 0u);
+}
+
+TEST_F(CgroupSupervisorFixture, FailClosedWhenCgroupRequiredAndUnavailable) {
+    codeforge::ResourceLimits limits;
+    limits.require_cgroup = true;
+
+    std::filesystem::path marker =
+        std::filesystem::temp_directory_path() / ("cf_should_not_exist_" + test_session_id_);
+    std::error_code ec;
+    std::filesystem::remove(marker, ec);
+
+    codeforge::CgroupSupervisor supervisor(
+        test_session_id_, limits, "/proc/nonexistent_cf_cgroup");
+    EXPECT_FALSE(supervisor.is_cgroup_ready());
+
+    auto result = supervisor.execute({"touch", marker.string()});
+    EXPECT_EQ(result.exit_code, -1);
+    EXPECT_FALSE(result.stderr_data.empty());
+    EXPECT_FALSE(std::filesystem::exists(marker));
+}
+
+TEST_F(CgroupSupervisorFixture, KillsGrandchildrenOnTimeout) {
+    codeforge::ResourceLimits limits;
+    limits.timeout_ms = std::chrono::milliseconds(100);
+
+    codeforge::CgroupSupervisor supervisor(test_session_id_, limits, mock_cgroup_root_);
+    auto start = std::chrono::steady_clock::now();
+    auto result = supervisor.execute({"sh", "-c", "sleep 5 & wait"});
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+
+    EXPECT_TRUE(result.timed_out);
+    EXPECT_LT(elapsed, 1000);
+}
+
+TEST_F(CgroupSupervisorFixture, PropagatesEnvironmentOverridesToChild) {
+    codeforge::ResourceLimits limits;
+    limits.env_overrides = {{"CF_TEST_TOKEN", "hello_env_42"}};
+
+    codeforge::CgroupSupervisor supervisor(test_session_id_, limits, mock_cgroup_root_);
+    auto result = supervisor.execute({"sh", "-c", "printf '%s' \"$CF_TEST_TOKEN\""});
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_EQ(result.stdout_data, "hello_env_42");
+}
+
 } // namespace

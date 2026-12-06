@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace codeforge {
@@ -16,12 +17,16 @@ struct ResourceLimits {
     uint64_t cpu_period_us{100000};               // 100ms period default (1 CPU core equivalent)
     uint64_t max_pids{64};                        // 64 PIDs limit default
     std::chrono::milliseconds timeout_ms{5000};   // 5s wall-clock timeout default
+    size_t max_output_bytes{MAX_OUTPUT_CAPTURE_BYTES};
+    bool require_cgroup{false};
+    std::vector<std::pair<std::string, std::string>> env_overrides{};
 };
 
 struct ExecutionResult {
     int exit_code{-1};
     bool timed_out{false};
     bool oom_killed{false};
+    bool output_truncated{false};
     std::string stdout_data;
     std::string stderr_data;
     uint64_t peak_memory_bytes{0};

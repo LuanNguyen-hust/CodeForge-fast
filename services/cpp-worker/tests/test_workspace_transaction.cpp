@@ -159,4 +159,36 @@ TEST_F(WorkspaceTransactionFixture, CleansUntrackedFilesOnDestruction) {
     EXPECT_FALSE(std::filesystem::exists(untracked_file));
 }
 
+TEST_F(WorkspaceTransactionFixture, EmptyPatchAppliesAsNoOpAndCleansUntrackedFiles) {
+    std::filesystem::path untracked_file = temp_dir_ / "src" / "artifact.tmp";
+    {
+        codeforge::WorkspaceTransaction tx(temp_dir_, "", {"hidden_tests/"});
+        EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::SAFE);
+        EXPECT_TRUE(tx.is_applied());
+        EXPECT_TRUE(tx.get_touched_files().empty());
+
+        std::ofstream ofs(untracked_file);
+        ofs << "artifact";
+    }
+    EXPECT_FALSE(std::filesystem::exists(untracked_file));
+}
+
+TEST_F(WorkspaceTransactionFixture, TracksTouchedFilesForSafePatch) {
+    std::string safe_patch =
+        "diff --git a/src/solution.cpp b/src/solution.cpp\n"
+        "--- a/src/solution.cpp\n"
+        "+++ b/src/solution.cpp\n"
+        "@@ -1,3 +1,3 @@\n"
+        " int solve() {\n"
+        "-    return 0;\n"
+        "+    return 7;\n"
+        " }\n";
+
+    codeforge::WorkspaceTransaction tx(temp_dir_, safe_patch, {"hidden_tests/"});
+    EXPECT_EQ(tx.get_security_status(), codeforge::PatchSecurityStatus::SAFE);
+    EXPECT_TRUE(tx.is_applied());
+    std::vector<std::string> expected = {"src/solution.cpp"};
+    EXPECT_EQ(tx.get_touched_files(), expected);
+}
+
 }  // namespace

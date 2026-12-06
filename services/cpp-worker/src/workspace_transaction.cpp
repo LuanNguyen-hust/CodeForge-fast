@@ -1,106 +1,83 @@
+#include "workspace_transaction.hpp"
+
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <iostream>
-#include <sstream>
-#include <workspace_transaction.hpp>
 
 namespace codeforge {
 namespace {
-bool contain_traversal(const std::filesystem::path& path) {
-    if (path.empty())
-        return false;
 
-    if (path.is_absolute())
-        return true;
-
-    for (const auto& part : path) {
-        if (part == "..") {
-            return true;
+bool write_all(int fd, const char* data, size_t size) {
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = write(fd, data + written, size - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
         }
+        if (n == 0) {
+            return false;
+        }
+        written += static_cast<size_t>(n);
     }
-
-    return false;
+    return true;
 }
 
-bool touch_banned_paths(const std::string& path, const std::vector<std::string>& banned_paths) {
-    if (path == "")
-        return false;
-
-    for (const auto& prefix : banned_paths) {
-        if (path.starts_with(prefix))
-            return true;
-    }
-    return false;
-}
-
-struct DiffPaths {
-    std::string old_f;
-    std::string new_f;
-};
-
-DiffPaths extract_paths(const std::string_view line) {
-    std::string_view remainder = line;
-    if (remainder.starts_with("diff --git")) {
-        remainder.remove_prefix(11);
-
-        size_t space_pos = remainder.find(' ');
-        std::string_view old_f = remainder.substr(0, space_pos);
-        std::string_view new_f = remainder.substr(space_pos + 1);
-        if (old_f.starts_with("a/"))
-            old_f.remove_prefix(2);
-        if (new_f.starts_with("b/"))
-            new_f.remove_prefix(2);
-
-        return {std::string(old_f), std::string(new_f)};
-    } else if (remainder.starts_with("--- a/")) {
-        remainder.remove_prefix(6);
-        return {std::string(remainder), std::string("")};
-    } else if (remainder.starts_with("+++ b/")) {
-        remainder.remove_prefix(6);
-        return {std::string(""), std::string(remainder)};
-    }
-
-    return {};
-}
-
-bool execute_git(const std::filesystem::path& repo_root, char* const args[]) {
+bool execute_git(const std::filesystem::path& /*repo_root*/, char* const args[]) {
     pid_t pid = fork();
 
     if (pid < 0) {
         std::cerr << "[WorkspaceTransaction] Error: fork() failed\n";
         return false;
     } else if (pid == 0) {
+        // Never pollute the daemon's NDJSON stdout with git diagnostic messages.
+        dup2(STDERR_FILENO, STDOUT_FILENO);
         execvp("git", args);
         _exit(127);
     }
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         std::cerr << "[WorkspaceTransaction] Git command failed with exit code "
-                  << WEXITSTATUS(status) << '\n';
+                  << (WIFEXITED(status) ? WEXITSTATUS(status) : -1) << '\n';
         return false;
     }
 
     return true;
 }
+
 }  // namespace
+
 WorkspaceTransaction::WorkspaceTransaction(const std::filesystem::path& repo_root,
                                            const std::string& git_patch,
                                            const std::vector<std::string>& banned_paths)
     : repo_root_(repo_root) {
-    // Stub: Zone A implementation will go here
-    security_status_ = validate_patch_headers(git_patch, banned_paths);
+    PatchAnalysis analysis = analyze_unified_patch(git_patch, banned_paths);
+    security_status_ = analysis.status;
+    touched_files_ = std::move(analysis.touched_files);
+
     if (security_status_ == PatchSecurityStatus::SAFE) {
-        // execute the patch
-        patch_applied_ = apply_patch(git_patch);
+        if (analysis.is_empty) {
+            // Baseline execution: no patch to apply, but keep RAII cleanup active for untracked artifacts.
+            patch_applied_ = true;
+        } else {
+            patch_applied_ = apply_patch(git_patch);
+        }
     }
 }
 
 WorkspaceTransaction::~WorkspaceTransaction() {
-    // Stub: Zone A RAII reset will go here
     if (patch_applied_) {
         reset_workspace();
     }
@@ -108,72 +85,52 @@ WorkspaceTransaction::~WorkspaceTransaction() {
 
 PatchSecurityStatus WorkspaceTransaction::validate_patch_headers(
     const std::string& patch, const std::vector<std::string>& banned_paths) {
-    std::istringstream stream(patch);
-    std::string line;
-    while (std::getline(stream, line)) {
-        // find the file being modified
-        std::string_view sv(line);
-        if (sv.starts_with("diff --git") || sv.starts_with("--- a/") || sv.starts_with("+++ b/")) {
-            auto [old_f, new_f] = extract_paths(std::string_view(line));
-
-            if (contain_traversal(old_f) || contain_traversal(new_f)) {
-                return PatchSecurityStatus::PATH_TRAVERSAL_DETECTED;
-            }
-
-            if (touch_banned_paths(old_f, banned_paths) ||
-                touch_banned_paths(new_f, banned_paths)) {
-                return PatchSecurityStatus::BANNED_PATH_MODIFIED;
-            }
-        }
-        // find mode of git patch
-        if (line == "new file mode 120000") {
-            return PatchSecurityStatus::SYMLINK_CREATION_BLOCKED;
-        }
-    }
-    return PatchSecurityStatus::SAFE;
+    return analyze_unified_patch(patch, banned_paths).status;
 }
 
 bool WorkspaceTransaction::apply_patch(const std::string& patch) {
     int pipefd[2];
-    int result = pipe(pipefd);
-
-    if (result == 0) {
-        pid_t pid = fork();
-
-        if (pid < 0) {
-            close(pipefd[0]);
-            close(pipefd[1]);
-            return false;
-        } else if (pid == 0) {
-            dup2(pipefd[0], STDIN_FILENO);
-            close(pipefd[0]);
-            close(pipefd[1]);
-            char* const args[] = {const_cast<char*>("git"),
-                                  const_cast<char*>("-C"),
-                                  const_cast<char*>(repo_root_.c_str()),
-                                  const_cast<char*>("apply"),
-                                  const_cast<char*>("--whitespace=nowarn"),
-                                  const_cast<char*>("-"),
-                                  nullptr};
-
-            execvp("git", args);
-
-            _exit(127);
-        } else {
-            write(pipefd[1], patch.data(), patch.size());
-            close(pipefd[1]);
-            close(pipefd[0]);
-
-            int status = 0;
-            waitpid(pid, &status, 0);
-
-            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                return true;
-            }
-        }
+    if (pipe(pipefd) != 0) {
+        return false;
     }
 
-    return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        dup2(pipefd[0], STDIN_FILENO);
+        dup2(STDERR_FILENO, STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        char* const args[] = {const_cast<char*>("git"),
+                              const_cast<char*>("-C"),
+                              const_cast<char*>(repo_root_.c_str()),
+                              const_cast<char*>("apply"),
+                              const_cast<char*>("--whitespace=nowarn"),
+                              const_cast<char*>("-"),
+                              nullptr};
+
+        execvp("git", args);
+        _exit(127);
+    }
+
+    close(pipefd[0]);
+    const bool wrote_all = write_all(pipefd[1], patch.data(), patch.size());
+    close(pipefd[1]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+
+    return wrote_all && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 void WorkspaceTransaction::reset_workspace() {
@@ -185,9 +142,14 @@ void WorkspaceTransaction::reset_workspace() {
                                 const_cast<char*>("HEAD"),
                                 nullptr};
     execute_git(repo_root_, reset_args);
-    char* const clean_args[] = {
-        const_cast<char*>("git"),   const_cast<char*>("-C"),  const_cast<char*>(repo_root_.c_str()),
-        const_cast<char*>("clean"), const_cast<char*>("-fd"), nullptr};
+
+    char* const clean_args[] = {const_cast<char*>("git"),
+                                const_cast<char*>("-C"),
+                                const_cast<char*>(repo_root_.c_str()),
+                                const_cast<char*>("clean"),
+                                const_cast<char*>("-fd"),
+                                nullptr};
     execute_git(repo_root_, clean_args);
 }
+
 }  // namespace codeforge
