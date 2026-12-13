@@ -35,6 +35,7 @@ export class ChallengeService {
       difficulty: challenge.difficulty,
       language: challenge.language,
       bannedPaths: challenge.bannedPaths,
+      ...(challenge.brief ? { brief: challenge.brief } : {}),
       createdAt: challenge.createdAt,
       files,
     };

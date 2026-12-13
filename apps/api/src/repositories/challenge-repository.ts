@@ -1,4 +1,8 @@
-import type { ChallengeDifficulty, ChallengeSummary } from '@codeforge/shared-types';
+import type {
+  ChallengeBrief,
+  ChallengeDifficulty,
+  ChallengeSummary,
+} from '@codeforge/shared-types';
 
 export interface ChallengeEntity extends ChallengeSummary {
   baseRepoS3Uri: string;
@@ -14,6 +18,7 @@ export interface UpsertChallengeInput {
   baseRepoS3Uri: string;
   canonicalDiff: string;
   rootCauseRubric: Record<string, unknown>;
+  brief?: ChallengeBrief | null;
   bannedPaths: string[];
 }
 

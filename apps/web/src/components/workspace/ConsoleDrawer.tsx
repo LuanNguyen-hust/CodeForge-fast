@@ -434,6 +434,12 @@ export function ConsoleDrawer({
                         )}{' '}
                         · exit {submissionExitCode}
                       </div>
+                      {lastSubmission && (
+                        <div className="mono-subtle">
+                          Public {lastSubmission.publicTestsPassed} · Hidden{' '}
+                          {lastSubmission.hiddenTestsPassed}
+                        </div>
+                      )}
                     </div>
                     <div className="ast-card">
                       <span className="ast-label">Sandbox Telemetry</span>

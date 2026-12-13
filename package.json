@@ -10,6 +10,8 @@
     "test:api": "pnpm --filter @codeforge/api run test",
     "test:web": "pnpm --filter @codeforge/web run test",
     "test:cpp": "ctest --test-dir services/cpp-worker/build --output-on-failure",
+    "test:integrity": "pnpm --filter @codeforge/shared-types run build && pnpm --filter @codeforge/api exec vitest run tests/app-integrity.test.ts",
+    "validate:challenges": "pnpm --filter @codeforge/shared-types run build && pnpm --filter @codeforge/api run validate:challenges",
     "test:seed": "cd challenges/py-order-leak && uv run pytest public_tests/"
   },
   "devDependencies": {

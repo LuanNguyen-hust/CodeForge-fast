@@ -58,9 +58,16 @@ describe('FetchCodeForgeApiClient', () => {
             id: '33333333-3333-4333-8333-333333333333',
             slug: 'py-order-leak',
             title: 'Fix Pool Leak',
-            difficulty: 'HARD',
+            difficulty: 'EASY',
             language: 'python',
             bannedPaths: ['hidden_tests/'],
+            brief: {
+              estimatedMinutes: 15,
+              symptomPreview: 'Pool drains on rejected requests.',
+              summary: 'Detailed summary from API.',
+              observedSymptoms: ['Timeouts after 5 failures'],
+              constraints: ['Do not increase max_connections'],
+            },
             createdAt: '2026-12-06T00:00:00.000Z',
             files: [{ path: 'src/order_service.py', content: 'pass', readOnly: false }],
           }),
@@ -80,6 +87,10 @@ describe('FetchCodeForgeApiClient', () => {
             cpuTimeUs: 500,
             passedCount: 1,
             failedCount: 0,
+            publicPassedCount: 1,
+            publicFailedCount: 0,
+            hiddenPassedCount: 0,
+            hiddenFailedCount: 0,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -100,6 +111,8 @@ describe('FetchCodeForgeApiClient', () => {
 
     const challenge = await client.getChallenge('py-order-leak');
     expect(challenge.slug).toBe('py-order-leak');
+    expect(challenge.difficulty).toBe('EASY');
+    expect(challenge.brief?.symptomPreview).toBe('Pool drains on rejected requests.');
     expect(seen[0].url).toBe('http://localhost:3001/api/challenges/py-order-leak');
     expect(seen[0].headers.Authorization).toBe('Bearer tok-123');
 
@@ -109,6 +122,8 @@ describe('FetchCodeForgeApiClient', () => {
 
     const runRes = await client.runPublicTests('sess-1');
     expect(runRes.status).toBe(ExecutionStatus.PASSED);
+    expect(runRes.publicPassedCount).toBe(1);
+    expect(runRes.hiddenPassedCount).toBe(0);
     expect(seen[2].method).toBe('POST');
   });
 

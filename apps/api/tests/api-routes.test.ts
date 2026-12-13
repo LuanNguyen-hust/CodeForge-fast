@@ -54,6 +54,7 @@ class InMemoryChallengeRepository implements IChallengeRepository {
       difficulty: c.difficulty,
       language: c.language,
       bannedPaths: c.bannedPaths,
+      ...(c.brief ? { brief: c.brief } : {}),
       createdAt: c.createdAt,
     }));
   }
@@ -75,6 +76,7 @@ class InMemoryChallengeRepository implements IChallengeRepository {
       difficulty: input.difficulty,
       language: input.language,
       bannedPaths: input.bannedPaths,
+      ...(input.brief ? { brief: input.brief } : {}),
       createdAt: existing?.createdAt ?? new Date().toISOString(),
       baseRepoS3Uri: input.baseRepoS3Uri,
       canonicalDiff: input.canonicalDiff,
@@ -218,6 +220,10 @@ describe('Control Plane API Routes (M3.1–M3.4)', () => {
       cpuTimeUs: 1200,
       passedCount: req.executionMode === 'PUBLIC_RUN' ? 1 : 2,
       failedCount: 0,
+      publicPassedCount: 1,
+      publicFailedCount: 0,
+      hiddenPassedCount: req.executionMode === 'PUBLIC_RUN' ? 0 : 1,
+      hiddenFailedCount: 0,
       astSummary: {
         modifiedFunctions: ['OrderService.process_order'],
         modifiedClasses: ['OrderService'],
@@ -437,6 +443,8 @@ describe('Control Plane API Routes (M3.1–M3.4)', () => {
 
     const winner = sub1.statusCode === 200 ? sub1.json() : sub2.json();
     expect(winner.submission.deterministicPass).toBe(true);
+    expect(winner.submission.publicTestsPassed).toBe(1);
+    expect(winner.submission.hiddenTestsPassed).toBe(1);
     expect(winner.execution.status).toBe('PASSED');
 
     // Patch sync and run after submission must fail with 409 Conflict

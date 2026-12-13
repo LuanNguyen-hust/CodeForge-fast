@@ -66,13 +66,22 @@ const ErrorEnvelopeSchema = z.object({
   message: z.string().optional(),
 });
 
+const ChallengeBriefSchema = z.object({
+  summary: z.string(),
+  symptomPreview: z.string(),
+  observedSymptoms: z.array(z.string()),
+  constraints: z.array(z.string()),
+  estimatedMinutes: z.number().int().positive(),
+});
+
 const ChallengeSummarySchema = z.object({
   id: z.string(),
   slug: z.string(),
   title: z.string(),
-  difficulty: z.enum(['MEDIUM', 'HARD', 'STAFF']),
+  difficulty: z.enum(['EASY', 'MEDIUM', 'HARD', 'STAFF']),
   language: z.string(),
   bannedPaths: z.array(z.string()),
+  brief: ChallengeBriefSchema.nullable().optional(),
   createdAt: z.string(),
 });
 
@@ -119,6 +128,10 @@ const ExecutionResponseSchema = z.object({
   cpuTimeUs: z.number(),
   passedCount: z.number().int(),
   failedCount: z.number().int(),
+  publicPassedCount: z.number().int().optional(),
+  publicFailedCount: z.number().int().optional(),
+  hiddenPassedCount: z.number().int().optional(),
+  hiddenFailedCount: z.number().int().optional(),
   astSummary: AstSummarySchema.optional(),
 });
 

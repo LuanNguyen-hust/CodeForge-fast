@@ -10,7 +10,8 @@
     "start": "node dist/server.js",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
-    "db:seed": "tsx src/scripts/seed-challenges.ts"
+    "db:seed": "tsx src/scripts/seed-challenges.ts",
+    "validate:challenges": "tsx src/scripts/validate-challenges.ts"
   },
   "dependencies": {
     "@codeforge/shared-types": "workspace:*",

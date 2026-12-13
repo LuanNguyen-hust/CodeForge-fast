@@ -99,9 +99,30 @@ describe('formatters', () => {
 });
 
 describe('challenge-metadata', () => {
-  it('returns authored brief for py-order-leak and dynamic fallback for other challenges', () => {
-    const known = getChallengePresentation({
+  it('prefers API-provided brief verbatim for any challenge slug and uses clean fallback only when absent', () => {
+    const apiBrief = {
+      estimatedMinutes: 20,
+      symptomPreview: 'API-provided preview for brand new challenge.',
+      summary: 'API-provided detailed root-cause summary.',
+      observedSymptoms: ['Symptom from manifest.json'],
+      constraints: ['Constraint from manifest.json'],
+    };
+
+    const withApiBrief = getChallengePresentation({
       id: 'ch-1',
+      slug: 'brand-new-challenge',
+      title: 'Brand New Challenge',
+      difficulty: 'EASY',
+      language: 'python',
+      bannedPaths: ['hidden_tests/'],
+      brief: apiBrief,
+      createdAt: '2026-12-06T00:00:00.000Z',
+    });
+    expect(withApiBrief).toEqual(apiBrief);
+
+    // Without API brief, even py-order-leak falls back dynamically (no hardcoded frontend slug map)
+    const withoutApiBrief = getChallengePresentation({
+      id: 'ch-2',
       slug: 'py-order-leak',
       title: 'Fix Connection Pool Starvation in Order Service',
       difficulty: 'HARD',
@@ -109,23 +130,10 @@ describe('challenge-metadata', () => {
       bannedPaths: ['hidden_tests/', 'pyproject.toml'],
       createdAt: '2026-12-06T00:00:00.000Z',
     });
-    expect(known.estimatedMinutes).toBe(35);
-    expect(known.observedSymptoms.length).toBeGreaterThan(0);
-    expect(known.constraints.length).toBeGreaterThan(0);
-
-    const unknown = getChallengePresentation({
-      id: 'ch-2',
-      slug: 'custom-rust-bug',
-      title: 'Fix Channel Deadlock',
-      difficulty: 'STAFF',
-      language: 'rust',
-      bannedPaths: ['hidden_tests/'],
-      createdAt: '2026-12-06T00:00:00.000Z',
-    });
-    expect(unknown.estimatedMinutes).toBe(45);
-    expect(unknown.summary).toContain('Fix Channel Deadlock');
-    expect(unknown.symptomPreview).toContain('Rust');
-    expect(unknown.constraints.join(' ')).toContain('hidden_tests/');
+    expect(withoutApiBrief.estimatedMinutes).toBe(35);
+    expect(withoutApiBrief.summary).toContain('Fix Connection Pool Starvation in Order Service');
+    expect(withoutApiBrief.symptomPreview).toContain('Python');
+    expect(withoutApiBrief.constraints.join(' ')).toContain('hidden_tests/');
   });
 });
 

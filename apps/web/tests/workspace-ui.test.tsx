@@ -25,6 +25,13 @@ function makeChallenge(): ChallengeDetail {
     difficulty: 'HARD',
     language: 'python',
     bannedPaths: ['hidden_tests/', 'pyproject.toml'],
+    brief: {
+      estimatedMinutes: 35,
+      symptomPreview: 'API brief symptom preview for order leak.',
+      summary: 'API brief summary for order leak.',
+      observedSymptoms: ['API symptom: pool stalls at 5 leases.'],
+      constraints: ['API constraint: keep pool size fixed at 5.'],
+    },
     createdAt: '2026-12-06T00:00:00.000Z',
     files: [
       {
@@ -394,8 +401,11 @@ describe('WorkspaceShell UI integration', () => {
     expect(fakeMonaco.setThemeCalls).toContain('codeforge-light');
     expect(fakeMonaco.createdCodeEditors.length).toBe(editorCountBeforeTheme);
 
-    // Brief tab displays summary, symptoms, constraints, and protected paths
+    // Brief tab displays API-driven summary, symptoms, constraints, and protected paths
     fireEvent.click(screen.getByRole('tab', { name: 'Brief' }));
+    expect(screen.getByText('API brief summary for order leak.')).toBeInTheDocument();
+    expect(screen.getByText('API symptom: pool stalls at 5 leases.')).toBeInTheDocument();
+    expect(screen.getByText('API constraint: keep pool size fixed at 5.')).toBeInTheDocument();
     expect(screen.getByText('Observed Symptoms')).toBeInTheDocument();
     expect(screen.getByText('Constraints')).toBeInTheDocument();
     expect(screen.getByText('Protected Paths')).toBeInTheDocument();
@@ -548,6 +558,7 @@ describe('WorkspaceShell UI integration', () => {
     });
     expect(document.querySelector('.submitted-banner')).toBeNull();
     expect(screen.getByText('2 passed')).toHaveClass('stat-add');
+    expect(screen.getByText(/Public 1 · Hidden 1/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Run Tests/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled();
 

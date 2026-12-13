@@ -20,6 +20,7 @@ export const DEFAULT_EXCLUDED_ENTRY_PREFIXES: readonly string[] = [
   'canonical.patch',
   'manifest.json',
   'rubric.json',
+  'verification/',
   'uv.lock',
   '.gitignore',
 ];

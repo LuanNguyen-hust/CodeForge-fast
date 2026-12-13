@@ -154,4 +154,44 @@ describe('ChallengeCatalog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Toggle color theme' }));
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
   });
+
+  it('renders API-driven brief metadata for arbitrary EASY challenges and filters by Easy difficulty', async () => {
+    const customEasy: ChallengeSummary = {
+      id: 'ch-easy-1',
+      slug: 'py-whitespace-coupon',
+      title: 'Trim Whitespace in Coupon Parser',
+      difficulty: 'EASY',
+      language: 'python',
+      bannedPaths: ['hidden_tests/'],
+      brief: {
+        estimatedMinutes: 12,
+        symptomPreview: 'Untrimmed coupon codes fail case-insensitive lookups.',
+        summary: 'Normalize input before lookup.',
+        observedSymptoms: ['Leading spaces reject valid coupons.'],
+        constraints: ['Keep signature intact.'],
+      },
+      createdAt: '2026-12-06T00:00:00.000Z',
+    };
+
+    const apiClient = makeStubClient({
+      listChallenges: vi.fn(async () => [...makeChallengeList(), customEasy]),
+    });
+
+    render(
+      <ThemeProvider>
+        <ChallengeCatalog apiClient={apiClient} />
+      </ThemeProvider>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Untrimmed coupon codes fail case-insensitive lookups.')
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText('~12 min')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Difficulty'), { target: { value: 'EASY' } });
+    expect(screen.getByText('py-whitespace-coupon')).toBeInTheDocument();
+    expect(screen.queryByText('py-order-leak')).not.toBeInTheDocument();
+  });
 });

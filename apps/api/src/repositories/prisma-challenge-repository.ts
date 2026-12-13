@@ -1,10 +1,31 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
-import type { ChallengeDifficulty, ChallengeSummary } from '@codeforge/shared-types';
+import { z } from 'zod';
+import type {
+  ChallengeBrief,
+  ChallengeDifficulty,
+  ChallengeSummary,
+} from '@codeforge/shared-types';
 import type {
   ChallengeEntity,
   IChallengeRepository,
   UpsertChallengeInput,
 } from './challenge-repository';
+
+const StoredBriefSchema = z.object({
+  summary: z.string().min(1),
+  symptomPreview: z.string().min(1),
+  observedSymptoms: z.array(z.string().min(1)).min(1),
+  constraints: z.array(z.string().min(1)).min(1),
+  estimatedMinutes: z.number().int().positive(),
+});
+
+function parseStoredBrief(raw: Prisma.JsonValue | null | undefined): ChallengeBrief | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const parsed = StoredBriefSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
 
 function mapChallengeSummary(row: {
   id: string;
@@ -13,8 +34,10 @@ function mapChallengeSummary(row: {
   difficulty: string;
   language: string;
   bannedPaths: string[];
+  brief?: Prisma.JsonValue | null;
   createdAt: Date;
 }): ChallengeSummary {
+  const brief = parseStoredBrief(row.brief);
   return {
     id: row.id,
     slug: row.slug,
@@ -22,6 +45,7 @@ function mapChallengeSummary(row: {
     difficulty: row.difficulty as ChallengeDifficulty,
     language: row.language,
     bannedPaths: row.bannedPaths,
+    ...(brief ? { brief } : {}),
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -35,6 +59,7 @@ function mapChallengeEntity(row: {
   baseRepoS3Uri: string;
   canonicalDiff: string;
   rootCauseRubric: Prisma.JsonValue;
+  brief?: Prisma.JsonValue | null;
   bannedPaths: string[];
   createdAt: Date;
 }): ChallengeEntity {
@@ -70,6 +95,7 @@ export class PrismaChallengeRepository implements IChallengeRepository {
         difficulty: true,
         language: true,
         bannedPaths: true,
+        brief: true,
         createdAt: true,
       },
     });
@@ -87,6 +113,11 @@ export class PrismaChallengeRepository implements IChallengeRepository {
   }
 
   async upsertChallenge(input: UpsertChallengeInput): Promise<ChallengeSummary> {
+    const briefValue =
+      input.brief !== undefined && input.brief !== null
+        ? (input.brief as unknown as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+
     const row = await this.prisma.challenge.upsert({
       where: { slug: input.slug },
       create: {
@@ -97,6 +128,7 @@ export class PrismaChallengeRepository implements IChallengeRepository {
         baseRepoS3Uri: input.baseRepoS3Uri,
         canonicalDiff: input.canonicalDiff,
         rootCauseRubric: input.rootCauseRubric as Prisma.InputJsonValue,
+        brief: briefValue,
         bannedPaths: input.bannedPaths,
       },
       update: {
@@ -106,6 +138,7 @@ export class PrismaChallengeRepository implements IChallengeRepository {
         baseRepoS3Uri: input.baseRepoS3Uri,
         canonicalDiff: input.canonicalDiff,
         rootCauseRubric: input.rootCauseRubric as Prisma.InputJsonValue,
+        brief: briefValue,
         bannedPaths: input.bannedPaths,
       },
     });

@@ -75,6 +75,10 @@ export const ExecutionResponseSchema: z.ZodType<ExecutionResponse> = z.object({
   cpuTimeUs: z.number().nonnegative(),
   passedCount: z.number().int().nonnegative(),
   failedCount: z.number().int().nonnegative(),
+  publicPassedCount: z.number().int().nonnegative().optional(),
+  publicFailedCount: z.number().int().nonnegative().optional(),
+  hiddenPassedCount: z.number().int().nonnegative().optional(),
+  hiddenFailedCount: z.number().int().nonnegative().optional(),
   astSummary: AstDiffSummarySchema.optional(),
 });
 
