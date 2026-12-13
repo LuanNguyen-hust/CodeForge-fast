@@ -121,3 +121,12 @@
 ### Offline `uv run pytest` Cold Startup Budget in `--network none` Containers
 * **Symptom:** Sequential `PUBLIC_RUN` + `HIDDEN_SUBMIT` `uv run pytest` invocations exceeded the 5s wall-clock timeout (`TIME_LIMIT_EXCEEDED`) under cold cache/overlayfs.
 * **Resolution:** Pre-sync `.venv` during Docker image build, lock `.venv` read-only, set `UV_OFFLINE=1` and `UV_NO_SYNC=1`, and configure `CODEFORGE_TIMEOUT_MS=10000` in the worker container environment.
+
+### Hidden Test `stderr` Leakage Under `mask_hidden_output`
+* **Symptom:** Enabling `CODEFORGE_MASK_HIDDEN_OUTPUT=1` masked `hid_res.stdout_data` with `[hidden test output masked]`, but still appended raw `hid_res.stderr_data` into the response `stderr`.
+* **Root Cause:** `ExecutionEngine::execute()` only gated `combined_stdout` on `config_.mask_hidden_output`, leaving `combined_stderr` unmasked for assertion failures or tracebacks emitted on `stderr`.
+* **Resolution:** Gate both hidden `stdout` and hidden `stderr` on `config_.mask_hidden_output` (replacing non-empty hidden stderr with `[hidden test stderr masked]`) and cap `combined_stderr` with `append_capped()`.
+
+### Hermetic C++20 Builds vs. `.gitignore`d Build Directories
+* **Symptom / Risk:** Keeping `build/` inside a challenge's `.gitignore` preserves compiled `.o` / test binaries across `WorkspaceTransaction` runs (`git clean -fd` skips ignored dirs), allowing stale binaries or coarse mtime resolution to leak one candidate's compiled patch into the next session.
+* **Resolution:** Pre-install static GoogleTest (`libgtest.a`, `libgtest_main.a`, `GTestConfig.cmake`) into `/usr/local` during the worker image build and leave `build/` **unignored** in challenge repositories so `~WorkspaceTransaction()`'s `git clean -fd` removes all compiled artifacts hermetically after every run.
