@@ -170,6 +170,31 @@ std::optional<ChallengeManifest> ChallengeManifest::load_from_file(
         }
     }
 
+    if (j.contains("build_command") && j.contains("build_commands")) {
+        error_out = "manifest cannot specify both build_command and build_commands";
+        return std::nullopt;
+    }
+
+    if (j.contains("build_command")) {
+        std::vector<std::string> cmd;
+        if (!parse_command_field(j["build_command"], cmd, error_out)) {
+            return std::nullopt;
+        }
+        manifest.build_commands.push_back(std::move(cmd));
+    } else if (j.contains("build_commands")) {
+        if (!j["build_commands"].is_array()) {
+            error_out = "build_commands must be an array";
+            return std::nullopt;
+        }
+        for (const auto& item : j["build_commands"]) {
+            std::vector<std::string> cmd;
+            if (!parse_command_field(item, cmd, error_out)) {
+                return std::nullopt;
+            }
+            manifest.build_commands.push_back(std::move(cmd));
+        }
+    }
+
     if (!j.contains("test_commands") || !j["test_commands"].is_object()) {
         error_out = "missing test_commands object in manifest";
         return std::nullopt;

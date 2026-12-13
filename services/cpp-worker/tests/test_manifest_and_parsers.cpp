@@ -167,6 +167,87 @@ TEST_F(ManifestFixture, RejectsMissingOrInvalidManifest) {
     EXPECT_FALSE(ChallengeManifest::load_from_file(missing_cmd, err).has_value());
 }
 
+TEST_F(ManifestFixture, LoadsBuildCommandsArrayAndSingleBuildCommandShorthand) {
+    auto p1 = write_manifest(R"({
+        "slug": "cpp-sample",
+        "title": "Fix Lock Inversion",
+        "language": "cpp",
+        "difficulty": "HARD",
+        "test_runner": "gtest",
+        "build_commands": [
+            "cmake -S . -B build -G Ninja",
+            ["cmake", "--build", "build", "-j2"]
+        ],
+        "test_commands": {
+            "public": ["./build/public_tests"],
+            "hidden": ["./build/hidden_tests"]
+        }
+    })");
+
+    std::string err;
+    auto m1 = ChallengeManifest::load_from_file(p1, err);
+    ASSERT_TRUE(m1.has_value()) << err;
+    ASSERT_EQ(m1->build_commands.size(), 2u);
+    EXPECT_EQ(m1->build_commands[0],
+              (std::vector<std::string>{"cmake", "-S", ".", "-B", "build", "-G", "Ninja"}));
+    EXPECT_EQ(m1->build_commands[1],
+              (std::vector<std::string>{"cmake", "--build", "build", "-j2"}));
+
+    auto p2 = write_manifest(R"({
+        "slug": "cpp-single",
+        "title": "Single Build Step",
+        "language": "cpp",
+        "difficulty": "MEDIUM",
+        "build_command": "g++ -std=c++20 src/main.cpp -o build/app",
+        "test_commands": {
+            "public": "./build/app"
+        }
+    })");
+
+    auto m2 = ChallengeManifest::load_from_file(p2, err);
+    ASSERT_TRUE(m2.has_value()) << err;
+    ASSERT_EQ(m2->build_commands.size(), 1u);
+    EXPECT_EQ(m2->build_commands[0],
+              (std::vector<std::string>{"g++", "-std=c++20", "src/main.cpp", "-o", "build/app"}));
+}
+
+TEST_F(ManifestFixture, RejectsShellInjectionAndMalformedBuildCommands) {
+    std::string err;
+
+    auto shell_injection = write_manifest(R"({
+        "slug": "cpp-bad",
+        "language": "cpp",
+        "build_commands": ["g++ main.cpp && rm -rf /"],
+        "test_commands": { "public": "./a.out" }
+    })");
+    EXPECT_FALSE(ChallengeManifest::load_from_file(shell_injection, err).has_value());
+
+    auto non_array = write_manifest(R"({
+        "slug": "cpp-bad",
+        "language": "cpp",
+        "build_commands": "g++ main.cpp",
+        "test_commands": { "public": "./a.out" }
+    })");
+    EXPECT_FALSE(ChallengeManifest::load_from_file(non_array, err).has_value());
+
+    auto empty_elem = write_manifest(R"({
+        "slug": "cpp-bad",
+        "language": "cpp",
+        "build_commands": [""],
+        "test_commands": { "public": "./a.out" }
+    })");
+    EXPECT_FALSE(ChallengeManifest::load_from_file(empty_elem, err).has_value());
+
+    auto both_keys = write_manifest(R"({
+        "slug": "cpp-bad",
+        "language": "cpp",
+        "build_command": "g++ a.cpp",
+        "build_commands": ["g++ b.cpp"],
+        "test_commands": { "public": "./a.out" }
+    })");
+    EXPECT_FALSE(ChallengeManifest::load_from_file(both_keys, err).has_value());
+}
+
 TEST(TestOutputParserTest, ParsesPytestSummaries) {
     PytestOutputParser parser;
     EXPECT_TRUE(parser.can_parse("pytest", "=== 3 passed in 0.12s ==="));

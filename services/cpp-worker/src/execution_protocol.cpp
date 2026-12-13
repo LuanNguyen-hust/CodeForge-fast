@@ -160,6 +160,10 @@ nlohmann::json serialize_execution_response(const ExecutionResponse& resp) {
         {"cpuTimeUs", resp.cpu_time_us},
         {"passedCount", resp.passed_count},
         {"failedCount", resp.failed_count},
+        {"publicPassedCount", resp.public_passed_count},
+        {"publicFailedCount", resp.public_failed_count},
+        {"hiddenPassedCount", resp.hidden_passed_count},
+        {"hiddenFailedCount", resp.hidden_failed_count},
     };
 
     if (resp.ast_summary.has_value()) {

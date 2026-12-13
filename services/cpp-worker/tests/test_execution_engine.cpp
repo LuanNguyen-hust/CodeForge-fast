@@ -66,6 +66,7 @@ protected:
                    "svc = OrderService()\n"
                    "if svc.process_order(10) is not True:\n"
                    "    print('SECRET_ASSERTION: expected True for positive order')\n"
+                   "    print('SECRET_STDERR_TRACE: hidden failure detail', file=sys.stderr)\n"
                    "    print('=== 1 failed in 0.01s ===')\n"
                    "    sys.exit(1)\n"
                    "print('=== 1 passed in 0.01s ===')\n");
@@ -146,6 +147,10 @@ TEST_F(ExecutionEngineFixture, BaselineEmptyPatchPassesPublicAndFailsHidden) {
     EXPECT_EQ(pub_resp.exit_code, 0);
     EXPECT_EQ(pub_resp.passed_count, 1);
     EXPECT_EQ(pub_resp.failed_count, 0);
+    EXPECT_EQ(pub_resp.public_passed_count, 1);
+    EXPECT_EQ(pub_resp.public_failed_count, 0);
+    EXPECT_EQ(pub_resp.hidden_passed_count, 0);
+    EXPECT_EQ(pub_resp.hidden_failed_count, 0);
 
     ExecutionRequest hid_req = pub_req;
     hid_req.session_id = "sess-base-hid";
@@ -156,6 +161,10 @@ TEST_F(ExecutionEngineFixture, BaselineEmptyPatchPassesPublicAndFailsHidden) {
     EXPECT_NE(hid_resp.exit_code, 0);
     EXPECT_EQ(hid_resp.passed_count, 1);
     EXPECT_EQ(hid_resp.failed_count, 1);
+    EXPECT_EQ(hid_resp.public_passed_count, 1);
+    EXPECT_EQ(hid_resp.public_failed_count, 0);
+    EXPECT_EQ(hid_resp.hidden_passed_count, 0);
+    EXPECT_EQ(hid_resp.hidden_failed_count, 1);
 }
 
 TEST_F(ExecutionEngineFixture, ValidFixPassesHiddenSubmitComputesAstAndResetsWorkspace) {
@@ -172,6 +181,10 @@ TEST_F(ExecutionEngineFixture, ValidFixPassesHiddenSubmitComputesAstAndResetsWor
     EXPECT_EQ(resp.exit_code, 0);
     EXPECT_EQ(resp.passed_count, 2);
     EXPECT_EQ(resp.failed_count, 0);
+    EXPECT_EQ(resp.public_passed_count, 1);
+    EXPECT_EQ(resp.public_failed_count, 0);
+    EXPECT_EQ(resp.hidden_passed_count, 1);
+    EXPECT_EQ(resp.hidden_failed_count, 0);
     EXPECT_GT(resp.peak_memory_kb, 0u);
     ASSERT_TRUE(resp.ast_summary.has_value());
     EXPECT_EQ(resp.ast_summary->modified_functions,
@@ -372,7 +385,11 @@ TEST_F(ExecutionEngineFixture, MasksHiddenOutputWhenConfigured) {
     EXPECT_EQ(resp.status, ExecutionStatus::FAILED);
     EXPECT_EQ(resp.passed_count, 1);
     EXPECT_EQ(resp.failed_count, 1);
+    EXPECT_EQ(resp.public_passed_count, 1);
+    EXPECT_EQ(resp.hidden_failed_count, 1);
     EXPECT_EQ(resp.stdout_data.find("SECRET_ASSERTION"), std::string::npos);
+    EXPECT_EQ(resp.stderr_data.find("SECRET_STDERR_TRACE"), std::string::npos);
+    EXPECT_EQ(resp.stdout_data.find("SECRET_STDERR_TRACE"), std::string::npos);
 }
 
 TEST_F(ExecutionEngineFixture, ReturnsServerFailureForMissingOrTraversalChallengeId) {
@@ -537,11 +554,195 @@ TEST_F(ExecutionEngineFixture, DaemonNdjsonLoopProcessesRequestsAndRecoversFromB
     EXPECT_EQ(j3.at("status").get<std::string>(), "PASSED");
     EXPECT_EQ(j3.at("passedCount").get<int>(), 2);
     EXPECT_EQ(j3.at("failedCount").get<int>(), 0);
+    EXPECT_EQ(j3.at("publicPassedCount").get<int>(), 1);
+    EXPECT_EQ(j3.at("hiddenPassedCount").get<int>(), 1);
     ASSERT_TRUE(j3.contains("astSummary"));
     EXPECT_EQ(j3["astSummary"].at("modifiedClasses"), nlohmann::json::array({"OrderService"}));
 #else
     FAIL() << "WORKER_DAEMON_PATH not defined";
 #endif
+}
+
+TEST_F(ExecutionEngineFixture, CompilesAndTestsCppChallengeHermeticallyAndClassifiesCompileError) {
+    const std::filesystem::path cpp_dir = workspaces_root_ / "cpp-sample";
+    const std::filesystem::path ran_marker = temp_root_ / "cpp_tests_should_not_run.marker";
+    std::filesystem::create_directories(cpp_dir / "include");
+    std::filesystem::create_directories(cpp_dir / "src");
+    std::filesystem::create_directories(cpp_dir / "public_tests");
+    std::filesystem::create_directories(cpp_dir / "hidden_tests");
+
+    write_file(cpp_dir / "include" / "calculator.hpp",
+               "#pragma once\n"
+               "namespace demo {\n"
+               "class Calculator {\n"
+               "public:\n"
+               "    int safe_divide(int a, int b) const;\n"
+               "};\n"
+               "}  // namespace demo\n");
+
+    write_file(cpp_dir / "src" / "calculator.cpp",
+               "#include \"calculator.hpp\"\n"
+               "namespace demo {\n"
+               "int Calculator::safe_divide(int a, int b) const {\n"
+               "    if (b == 0) {\n"
+               "        return -1;\n"
+               "    }\n"
+               "    return a / b;\n"
+               "}\n"
+               "}  // namespace demo\n");
+
+    write_file(cpp_dir / "public_tests" / "test_public.cpp",
+               "#include <fstream>\n"
+               "#include <iostream>\n"
+               "#include \"calculator.hpp\"\n"
+               "int main() {\n"
+               "    demo::Calculator calc;\n"
+               "    if (calc.safe_divide(10, 2) != 5) {\n"
+               "        std::cout << \"[  FAILED  ] 1 test.\\n\";\n"
+               "        return 1;\n"
+               "    }\n"
+               "    std::cout << \"[==========] 1 test ran.\\n[  PASSED  ] 1 test.\\n\";\n"
+               "    return 0;\n"
+               "}\n");
+
+    write_file(cpp_dir / "hidden_tests" / "test_hidden.cpp",
+               "#include <fstream>\n"
+               "#include <iostream>\n"
+               "#include \"calculator.hpp\"\n"
+               "int main() {\n"
+               "    std::ofstream(\"" + ran_marker.string() + "\") << \"ran\";\n"
+               "    demo::Calculator calc;\n"
+               "    if (calc.safe_divide(10, 0) != 0) {\n"
+               "        std::cout << \"[  FAILED  ] 1 test.\\n\";\n"
+               "        return 1;\n"
+               "    }\n"
+               "    std::cout << \"[==========] 1 test ran.\\n[  PASSED  ] 1 test.\\n\";\n"
+               "    return 0;\n"
+               "}\n");
+
+    nlohmann::json cpp_manifest = {
+        {"slug", "cpp-sample"},
+        {"title", "Fix Division Guard"},
+        {"language", "cpp"},
+        {"difficulty", "MEDIUM"},
+        {"test_runner", "gtest"},
+        {"banned_paths", {"hidden_tests/", ".git/"}},
+        {"banned_symbols", {"system"}},
+        {"build_commands",
+         {
+             {"mkdir", "-p", "build"},
+             {"g++", "-std=c++20", "-Iinclude", "src/calculator.cpp", "public_tests/test_public.cpp",
+              "-o", "build/public_tests"},
+             {"g++", "-std=c++20", "-Iinclude", "src/calculator.cpp", "hidden_tests/test_hidden.cpp",
+              "-o", "build/hidden_tests"},
+         }},
+        {"test_commands",
+         {
+             {"public", {"./build/public_tests"}},
+             {"hidden", {"./build/hidden_tests"}},
+         }},
+    };
+    write_file(cpp_dir / "manifest.json", cpp_manifest.dump(2));
+
+    std::string git_cmd =
+        "git -C " + cpp_dir.string() + " init -q && " +
+        "git -C " + cpp_dir.string() + " config user.name 'CodeForge' && " +
+        "git -C " + cpp_dir.string() + " config user.email 'worker@codeforge.local' && " +
+        "git -C " + cpp_dir.string() + " add . && " +
+        "git -C " + cpp_dir.string() + " commit -m 'Baseline' -q";
+    ASSERT_EQ(std::system(git_cmd.c_str()), 0);
+
+    WorkerConfig cfg = make_config();
+    cfg.default_limits.timeout_ms = std::chrono::milliseconds(15000);
+    ExecutionEngine engine(cfg);
+
+    // 1. Baseline HIDDEN_SUBMIT: compiles, passes public, fails hidden, cleans build/.
+    ExecutionRequest base_req;
+    base_req.challenge_id = "cpp-sample";
+    base_req.session_id = "cpp-base-1";
+    base_req.execution_mode = ExecutionMode::HIDDEN_SUBMIT;
+    ExecutionResponse base_resp = engine.execute(base_req);
+    EXPECT_EQ(base_resp.status, ExecutionStatus::FAILED);
+    EXPECT_EQ(base_resp.public_passed_count, 1);
+    EXPECT_EQ(base_resp.public_failed_count, 0);
+    EXPECT_EQ(base_resp.hidden_passed_count, 0);
+    EXPECT_EQ(base_resp.hidden_failed_count, 1);
+    EXPECT_EQ(base_resp.passed_count, 1);
+    EXPECT_EQ(base_resp.failed_count, 1);
+    EXPECT_FALSE(std::filesystem::exists(cpp_dir / "build"));
+
+    // 2. Broken C++ syntax patch -> COMPILE_ERROR and tests MUST NOT execute.
+    std::error_code ec;
+    std::filesystem::remove(ran_marker, ec);
+    ExecutionRequest bad_syntax = base_req;
+    bad_syntax.session_id = "cpp-syntax-err";
+    bad_syntax.git_patch =
+        "diff --git a/src/calculator.cpp b/src/calculator.cpp\n"
+        "--- a/src/calculator.cpp\n"
+        "+++ b/src/calculator.cpp\n"
+        "@@ -4,3 +4,3 @@ int Calculator::safe_divide(int a, int b) const {\n"
+        "     if (b == 0) {\n"
+        "-        return -1;\n"
+        "+        return missing_symbol_error\n"
+        "     }\n";
+    ExecutionResponse syntax_resp = engine.execute(bad_syntax);
+    EXPECT_EQ(syntax_resp.status, ExecutionStatus::COMPILE_ERROR);
+    EXPECT_NE(syntax_resp.exit_code, 0);
+    EXPECT_FALSE(std::filesystem::exists(ran_marker));
+    EXPECT_FALSE(std::filesystem::exists(cpp_dir / "build"));
+
+    // 3. Valid C++ fix patch -> builds, passes public + hidden, computes tree-sitter-cpp AST, cleans build/.
+    ExecutionRequest fix_req = base_req;
+    fix_req.session_id = "cpp-fix-1";
+    fix_req.git_patch =
+        "diff --git a/src/calculator.cpp b/src/calculator.cpp\n"
+        "--- a/src/calculator.cpp\n"
+        "+++ b/src/calculator.cpp\n"
+        "@@ -4,3 +4,3 @@ int Calculator::safe_divide(int a, int b) const {\n"
+        "     if (b == 0) {\n"
+        "-        return -1;\n"
+        "+        return 0;\n"
+        "     }\n";
+    ExecutionResponse fix_resp = engine.execute(fix_req);
+    EXPECT_EQ(fix_resp.status, ExecutionStatus::PASSED) << fix_resp.stderr_data;
+    EXPECT_EQ(fix_resp.exit_code, 0);
+    EXPECT_EQ(fix_resp.public_passed_count, 1);
+    EXPECT_EQ(fix_resp.hidden_passed_count, 1);
+    EXPECT_EQ(fix_resp.passed_count, 2);
+    EXPECT_EQ(fix_resp.failed_count, 0);
+    ASSERT_TRUE(fix_resp.ast_summary.has_value());
+    EXPECT_FALSE(fix_resp.ast_summary->modified_functions.empty());
+    EXPECT_FALSE(std::filesystem::exists(cpp_dir / "build"));
+
+    // 4. Hermeticity check: re-running baseline MUST STILL FAIL hidden (no stale binary reuse).
+    ExecutionRequest base_again = base_req;
+    base_again.session_id = "cpp-base-2";
+    ExecutionResponse base_again_resp = engine.execute(base_again);
+    EXPECT_EQ(base_again_resp.status, ExecutionStatus::FAILED);
+    EXPECT_EQ(base_again_resp.public_passed_count, 1);
+    EXPECT_EQ(base_again_resp.hidden_passed_count, 0);
+    EXPECT_EQ(base_again_resp.hidden_failed_count, 1);
+
+    // 5. Banned symbol in C++ -> AST_VIOLATION before build or tests execute.
+    std::filesystem::remove(ran_marker, ec);
+    ExecutionRequest banned_req = base_req;
+    banned_req.session_id = "cpp-banned-sym";
+    banned_req.git_patch =
+        "diff --git a/src/calculator.cpp b/src/calculator.cpp\n"
+        "--- a/src/calculator.cpp\n"
+        "+++ b/src/calculator.cpp\n"
+        "@@ -1,4 +1,6 @@\n"
+        "+#include <cstdlib>\n"
+        " #include \"calculator.hpp\"\n"
+        " namespace demo {\n"
+        " int Calculator::safe_divide(int a, int b) const {\n"
+        "+    std::system(\"id\");\n"
+        "     if (b == 0) {\n";
+    ExecutionResponse banned_resp = engine.execute(banned_req);
+    EXPECT_EQ(banned_resp.status, ExecutionStatus::AST_VIOLATION);
+    ASSERT_TRUE(banned_resp.ast_summary.has_value());
+    EXPECT_FALSE(banned_resp.ast_summary->banned_violations.empty());
+    EXPECT_FALSE(std::filesystem::exists(ran_marker));
 }
 
 }  // namespace

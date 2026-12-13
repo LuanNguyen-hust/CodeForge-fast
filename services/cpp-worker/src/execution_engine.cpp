@@ -281,31 +281,127 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
         return resp;
     }
 
-    // Gate 1: Isolated cgroups v2 execution.
+    // Gate 1: Isolated cgroups v2 execution (optional build commands -> public -> hidden).
     const uint64_t seq = ++run_counter_;
     const std::string cgroup_leaf_base = request.session_id + "_" + std::to_string(seq);
     const auto overall_start = std::chrono::steady_clock::now();
 
+    auto parse_counts = [&](const ExecutionResult& res) -> TestCounts {
+        TestCounts counts = parsers_.parse(manifest->test_runner, res.stdout_data);
+        if (!counts.parsed && !res.stderr_data.empty()) {
+            counts = parsers_.parse(manifest->test_runner, res.stderr_data);
+        }
+        return counts;
+    };
+
+    uint64_t max_peak_bytes = 0;
+    uint64_t total_cpu_us = 0;
+    bool output_truncated = false;
+    bool stderr_truncated = false;
+    std::string combined_stdout;
+    std::string combined_stderr;
+    std::string combined_raw_output;
+
+    // Optional build stage (compiled challenges): any non-zero exit aborts with COMPILE_ERROR
+    // without running public or hidden test commands.
+    for (size_t idx = 0; idx < manifest->build_commands.size(); ++idx) {
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - overall_start);
+        if (elapsed >= limits.timeout_ms) {
+            resp.status = ExecutionStatus::TIME_LIMIT_EXCEEDED;
+            resp.exit_code = 137;
+            resp.stdout_data = std::move(combined_stdout);
+            resp.stderr_data = std::move(combined_stderr);
+            resp.output_truncated = output_truncated || stderr_truncated;
+            resp.peak_memory_kb = max_peak_bytes / 1024ULL;
+            resp.cpu_time_us = total_cpu_us;
+            resp.ast_summary = std::move(agg_ast);
+            return resp;
+        }
+
+        ResourceLimits build_limits = limits;
+        build_limits.timeout_ms = limits.timeout_ms - elapsed;
+        ExecutionResult build_res;
+        {
+            CgroupSupervisor build_sup(
+                cgroup_leaf_base + "_bld_" + std::to_string(idx), build_limits, config_.cgroup_root);
+            build_res = build_sup.execute(manifest->build_commands[idx], repo_canon);
+        }
+
+        max_peak_bytes = std::max(max_peak_bytes, build_res.peak_memory_bytes);
+        total_cpu_us += build_res.user_cpu_us + build_res.system_cpu_us;
+        output_truncated = output_truncated || build_res.output_truncated;
+        append_capped(combined_stdout, build_res.stdout_data, limits.max_output_bytes, output_truncated);
+        if (!build_res.stderr_data.empty()) {
+            if (!combined_stderr.empty()) {
+                append_capped(combined_stderr, "\n", limits.max_output_bytes, stderr_truncated);
+            }
+            append_capped(combined_stderr, build_res.stderr_data, limits.max_output_bytes, stderr_truncated);
+        }
+
+        if (build_res.oom_killed || build_res.timed_out || build_res.exit_code != 0) {
+            if (build_res.oom_killed) {
+                resp.status = ExecutionStatus::MEMORY_LIMIT_EXCEEDED;
+            } else if (build_res.timed_out) {
+                resp.status = ExecutionStatus::TIME_LIMIT_EXCEEDED;
+            } else if (build_res.exit_code < 0 || build_res.exit_code == 127) {
+                resp.status = ExecutionStatus::SERVER_FAILURE;
+            } else {
+                resp.status = ExecutionStatus::COMPILE_ERROR;
+            }
+            resp.exit_code = build_res.exit_code;
+            resp.stdout_data = std::move(combined_stdout);
+            resp.stderr_data = std::move(combined_stderr);
+            resp.output_truncated = output_truncated || stderr_truncated;
+            resp.peak_memory_kb = max_peak_bytes / 1024ULL;
+            resp.cpu_time_us = total_cpu_us;
+            resp.ast_summary = std::move(agg_ast);
+            return resp;
+        }
+    }
+
+    auto elapsed_before_pub = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - overall_start);
+    if (elapsed_before_pub >= limits.timeout_ms) {
+        resp.status = ExecutionStatus::TIME_LIMIT_EXCEEDED;
+        resp.exit_code = 137;
+        resp.stdout_data = std::move(combined_stdout);
+        resp.stderr_data = std::move(combined_stderr);
+        resp.output_truncated = output_truncated || stderr_truncated;
+        resp.peak_memory_kb = max_peak_bytes / 1024ULL;
+        resp.cpu_time_us = total_cpu_us;
+        resp.ast_summary = std::move(agg_ast);
+        return resp;
+    }
+
+    ResourceLimits pub_limits = limits;
+    pub_limits.timeout_ms = limits.timeout_ms - elapsed_before_pub;
     ExecutionResult pub_res;
     {
-        CgroupSupervisor pub_sup(cgroup_leaf_base + "_pub", limits, config_.cgroup_root);
+        CgroupSupervisor pub_sup(cgroup_leaf_base + "_pub", pub_limits, config_.cgroup_root);
         pub_res = pub_sup.execute(manifest->public_command, repo_canon);
     }
 
-    const TestCounts pub_counts = parsers_.parse(manifest->test_runner, pub_res.stdout_data);
-    int total_passed = pub_counts.passed;
-    int total_failed = pub_counts.failed;
-    uint64_t max_peak_bytes = pub_res.peak_memory_bytes;
-    uint64_t total_cpu_us = pub_res.user_cpu_us + pub_res.system_cpu_us;
+    const TestCounts pub_counts = parse_counts(pub_res);
+    int public_passed = pub_counts.passed;
+    int public_failed = pub_counts.failed;
+    int hidden_passed = 0;
+    int hidden_failed = 0;
+    max_peak_bytes = std::max(max_peak_bytes, pub_res.peak_memory_bytes);
+    total_cpu_us += pub_res.user_cpu_us + pub_res.system_cpu_us;
     bool any_oom = pub_res.oom_killed;
     bool any_timeout = pub_res.timed_out;
-    bool output_truncated = pub_res.output_truncated;
+    output_truncated = output_truncated || pub_res.output_truncated;
     int final_exit_code = pub_res.exit_code;
 
-    std::string combined_stdout;
-    std::string combined_raw_output = pub_res.stdout_data;
+    combined_raw_output.append(pub_res.stdout_data);
     append_capped(combined_stdout, pub_res.stdout_data, limits.max_output_bytes, output_truncated);
-    std::string combined_stderr = pub_res.stderr_data;
+    if (!pub_res.stderr_data.empty()) {
+        if (!combined_stderr.empty()) {
+            append_capped(combined_stderr, "\n", limits.max_output_bytes, stderr_truncated);
+        }
+        append_capped(combined_stderr, pub_res.stderr_data, limits.max_output_bytes, stderr_truncated);
+    }
 
     if (request.execution_mode == ExecutionMode::HIDDEN_SUBMIT &&
         !pub_res.timed_out &&
@@ -327,9 +423,9 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
                 hid_res = hid_sup.execute(manifest->hidden_command, repo_canon);
             }
 
-            const TestCounts hid_counts = parsers_.parse(manifest->test_runner, hid_res.stdout_data);
-            total_passed += hid_counts.passed;
-            total_failed += hid_counts.failed;
+            const TestCounts hid_counts = parse_counts(hid_res);
+            hidden_passed = hid_counts.passed;
+            hidden_failed = hid_counts.failed;
             max_peak_bytes = std::max(max_peak_bytes, hid_res.peak_memory_bytes);
             total_cpu_us += hid_res.user_cpu_us + hid_res.system_cpu_us;
             any_oom = any_oom || hid_res.oom_killed;
@@ -342,15 +438,24 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
                               "[hidden test output masked]\n",
                               limits.max_output_bytes,
                               output_truncated);
+                if (!hid_res.stderr_data.empty()) {
+                    if (!combined_stderr.empty()) {
+                        append_capped(combined_stderr, "\n", limits.max_output_bytes, stderr_truncated);
+                    }
+                    append_capped(combined_stderr,
+                                  "[hidden test stderr masked]",
+                                  limits.max_output_bytes,
+                                  stderr_truncated);
+                }
             } else {
                 append_capped(
                     combined_stdout, hid_res.stdout_data, limits.max_output_bytes, output_truncated);
-            }
-            if (!hid_res.stderr_data.empty()) {
-                if (!combined_stderr.empty()) {
-                    combined_stderr.push_back('\n');
+                if (!hid_res.stderr_data.empty()) {
+                    if (!combined_stderr.empty()) {
+                        append_capped(combined_stderr, "\n", limits.max_output_bytes, stderr_truncated);
+                    }
+                    append_capped(combined_stderr, hid_res.stderr_data, limits.max_output_bytes, stderr_truncated);
                 }
-                combined_stderr.append(hid_res.stderr_data);
             }
 
             if (hid_res.oom_killed || hid_res.timed_out || hid_res.exit_code < 0 ||
@@ -360,16 +465,23 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
         }
     }
 
+    const int total_passed = public_passed + hidden_passed;
+    const int total_failed = public_failed + hidden_failed;
+
     resp.status = classify_status(
         final_exit_code, any_timeout, any_oom, total_failed, combined_raw_output);
     resp.exit_code = final_exit_code;
     resp.stdout_data = std::move(combined_stdout);
     resp.stderr_data = std::move(combined_stderr);
-    resp.output_truncated = output_truncated;
+    resp.output_truncated = output_truncated || stderr_truncated;
     resp.peak_memory_kb = max_peak_bytes / 1024ULL;
     resp.cpu_time_us = total_cpu_us;
     resp.passed_count = total_passed;
     resp.failed_count = total_failed;
+    resp.public_passed_count = public_passed;
+    resp.public_failed_count = public_failed;
+    resp.hidden_passed_count = hidden_passed;
+    resp.hidden_failed_count = hidden_failed;
     resp.ast_summary = std::move(agg_ast);
     return resp;
 }

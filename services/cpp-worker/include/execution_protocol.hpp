@@ -47,6 +47,10 @@ struct ExecutionResponse {
     uint64_t cpu_time_us{0};
     int passed_count{0};
     int failed_count{0};
+    int public_passed_count{0};
+    int public_failed_count{0};
+    int hidden_passed_count{0};
+    int hidden_failed_count{0};
     std::optional<AstDiffSummary> ast_summary;
 };
 

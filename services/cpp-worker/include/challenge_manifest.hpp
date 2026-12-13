@@ -18,6 +18,7 @@ struct ChallengeManifest {
     std::string test_runner{"auto"};
     std::vector<std::string> banned_paths;
     std::vector<std::string> banned_symbols;
+    std::vector<std::vector<std::string>> build_commands;
     std::vector<std::string> public_command;
     std::vector<std::string> hidden_command;
     std::optional<uint64_t> timeout_ms;

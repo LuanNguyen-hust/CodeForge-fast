@@ -87,8 +87,12 @@ TEST(ExecutionProtocolTest, SerializesExactCamelCaseContractMatchingSharedTypes)
     resp.output_truncated = false;
     resp.peak_memory_kb = 4096;
     resp.cpu_time_us = 12345;
-    resp.passed_count = 1;
-    resp.failed_count = 0;
+    resp.passed_count = 3;
+    resp.failed_count = 1;
+    resp.public_passed_count = 2;
+    resp.public_failed_count = 0;
+    resp.hidden_passed_count = 1;
+    resp.hidden_failed_count = 1;
     resp.ast_summary = ast;
 
     nlohmann::json j = serialize_execution_response(resp);
@@ -99,8 +103,12 @@ TEST(ExecutionProtocolTest, SerializesExactCamelCaseContractMatchingSharedTypes)
     EXPECT_EQ(j.at("outputTruncated"), false);
     EXPECT_EQ(j.at("peakMemoryKb"), 4096);
     EXPECT_EQ(j.at("cpuTimeUs"), 12345);
-    EXPECT_EQ(j.at("passedCount"), 1);
-    EXPECT_EQ(j.at("failedCount"), 0);
+    EXPECT_EQ(j.at("passedCount"), 3);
+    EXPECT_EQ(j.at("failedCount"), 1);
+    EXPECT_EQ(j.at("publicPassedCount"), 2);
+    EXPECT_EQ(j.at("publicFailedCount"), 0);
+    EXPECT_EQ(j.at("hiddenPassedCount"), 1);
+    EXPECT_EQ(j.at("hiddenFailedCount"), 1);
     ASSERT_TRUE(j.contains("astSummary"));
     EXPECT_EQ(j["astSummary"].at("modifiedFunctions"), nlohmann::json::array({"OrderService.process_order"}));
     EXPECT_EQ(j["astSummary"].at("modifiedClasses"), nlohmann::json::array({"OrderService"}));
