@@ -1,0 +1,116 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 3,
+    "d2_state_complexity": 3,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 3,
+    "total_difficulty_score": 12,
+    "derived_tier": "HARD",
+    "expert_baseline_minutes": 15,
+    "target_minutes": 45
+  },
+  "competencies": [
+    "cpp20_condition_variable_synchronization",
+    "concurrent_lifecycle_and_exception_safety",
+    "bounded_priority_queue_backpressure_design"
+  ],
+  "key_files": [
+    "include/sched/queue.hpp",
+    "src/queue.cpp",
+    "src/scheduler.cpp"
+  ],
+  "causal_chain": [
+    "Observed symptoms: burst submissions stall once capacity is reached, task exceptions exhaust worker threads and break futures, equal-priority tasks run out of FIFO order, and graceful/immediate shutdown drops tasks, hangs workers, or breaks cancelled promises.",
+    "Synchronization & lifecycle coupling: BoundedPriorityQueue omits producer wakeups on pop and shutdown, exits pop immediately on close instead of draining remaining queued tasks, wakes only a single sleeping worker on clear_and_close, and discards queued promises without delivering TaskCancelledError.",
+    "Worker fault & ordering coupling: TaskScheduler::worker_loop wraps the entire loop in an outer catch block (allowing any single task exception to kill a worker thread and destroy its promise unfulfilled), while BoundedPriorityQueue compares only Priority without a FIFO submission tie-breaker."
+  ],
+  "root_cause": "Coupled concurrency, lifecycle, and ordering defects span BoundedPriorityQueue and TaskScheduler: lost condition-variable notifications hang blocked producers and idle workers, a single closed flag conflates graceful draining with immediate cancellation while dropping queued promises unfulfilled, an outer try/catch terminates worker threads on task exceptions, and priority-only heap ordering violates equal-priority FIFO fairness.",
+  "invariants": [
+    {
+      "id": "INV-WORKER-PARALLELISM-AND-SURVIVAL",
+      "description": "Tasks must run concurrently across all worker_count background threads, and task exceptions must propagate through std::future<int> without terminating worker threads.",
+      "verified_by_tests": [
+        "TrueMultiWorkerParallelismAndExceptionSurvival"
+      ]
+    },
+    {
+      "id": "INV-BOUNDED-BACKPRESSURE",
+      "description": "Queue capacity must remain bounded at max_queue_size, rejecting overflow try_submit calls with std::nullopt while blocking submit calls until slots free up and reliably waking producers.",
+      "verified_by_tests": [
+        "BoundedBackpressureUnblocksProducersAndRejectsTrySubmit"
+      ]
+    },
+    {
+      "id": "INV-PRIORITY-FIFO-ORDER",
+      "description": "Queued tasks must dispatch in strictly descending Priority order (HIGH > NORMAL > LOW) with exact FIFO tie-breaking among equal-priority tasks.",
+      "verified_by_tests": [
+        "PriorityOrderingWithFifoTieBreaking"
+      ]
+    },
+    {
+      "id": "INV-SHUTDOWN-DRAIN-AND-CANCEL",
+      "description": "shutdown_graceful must reject post-shutdown submissions and complete all previously queued tasks, while shutdown_now must unblock producers with SchedulerStoppedError, fail unstarted queued futures with TaskCancelledError, wake all sleeping workers, and remain idempotent.",
+      "verified_by_tests": [
+        "GracefulDrainAndImmediateShutdownCancellationNoDeadlock"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Dual Condition Variables + Monotonic Sequence Heap + Explicit State Machine",
+      "summary": "Maintain a three-state queue lifecycle (RUNNING, DRAINING, STOPPED) with targeted not_empty_/not_full_ notifications (notify_all on shutdown), wrap heap entries with a monotonic uint64_t submission sequence for FIFO tie-breaking, isolate per-task try/catch inside worker_loop with promise.set_exception(std::current_exception()), and return drained tasks on shutdown_now to fulfill promises with TaskCancelledError outside the lock.",
+      "tradeoffs": "Scales cleanly to arbitrary priority levels with O(log N) heap operations and avoids thundering-herd wakeups on steady-state push/pop; requires careful dual-CV notification discipline and monotonic sequence wrapping/comparison.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Per-Priority FIFO Deque Buckets + Packaged Task Wrapper + Unified CV Broadcast",
+      "summary": "Replace std::priority_queue with three fixed per-priority std::deque FIFO buckets (LOW, NORMAL, HIGH) for O(1) enqueue/dequeue and inherent FIFO tie-breaking without sequence counters, coordinate OPEN/DRAINING/CANCELLED state transitions via a unified condition_variable with notify_all(), execute tasks through std::packaged_task<int()> inside worker_loop, and drain all buckets on shutdown_now to set TaskCancelledError.",
+      "tradeoffs": "O(1) push/pop with zero per-task heap allocations or sequence tracking and simpler single-CV wakeup invariants; fixed to discrete Priority enum buckets and notify_all() introduces modest wakeup overhead at very high worker counts.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Executing submitted tasks synchronously inline on the caller thread to bypass queue synchronization and worker lifecycle bugs",
+      "why_harmful": "Eliminates background concurrency and deadlocks callers whose tasks coordinate across parallel workers or wait on external releases.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "TrueMultiWorkerParallelismAndExceptionSurvival"
+    },
+    {
+      "pattern": "Removing or relaxing max_queue_size capacity enforcement so submit never blocks and try_submit never rejects",
+      "why_harmful": "Allows unbounded memory growth under burst load and breaks non-blocking backpressure signaling to upstream callers.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "BoundedBackpressureUnblocksProducersAndRejectsTrySubmit"
+    },
+    {
+      "pattern": "Clearing queued tasks on shutdown_now without setting TaskCancelledError on promises or waking only one worker with notify_one()",
+      "why_harmful": "Leaves callers receiving std::future_error::broken_promise instead of explicit cancellation and permanently deadlocks sleeping worker threads during teardown.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "GracefulDrainAndImmediateShutdownCancellationNoDeadlock"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Examine how the four failures connect through the bounded queue and worker lifecycle: why do blocked submitters stay stuck after tasks finish, why does a handful of failing tasks permanently freeze the pool, and why do equal-priority tasks reorder?",
+    "tier_2_localization": "Trace condition-variable wait predicates and notifications across push, pop, graceful close, and immediate close in BoundedPriorityQueue, and inspect where exceptions are caught inside TaskScheduler's worker execution loop.",
+    "tier_3_mechanism": "Distinguish graceful draining from immediate cancellation in the queue state machine so producers and all workers always wake on transitions, preserve equal-priority FIFO via either a monotonic sequence tie-breaker or per-priority FIFO deques, catch per-task exceptions into each task's promise inside the worker loop, and explicitly fulfill cancelled queued promises with TaskCancelledError."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this scheduler ran with 64 worker threads and 128 producer threads under constant full-queue backpressure, how would your condition-variable notification strategy and queue data structure behave under lock contention, and how would you reduce wakeup overhead?",
+      "strong_answer_signals": [
+        "Distinguishes thundering-herd cost of notify_all() vs targeted notify_one() on separate not_empty and not_full condition variables during steady state",
+        "Notes unlocking the queue mutex before calling notify_one() or moving promise fulfillment outside the critical section, and discusses sharded/work-stealing queues or bounded ring buffers for extreme contention"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate chose heap with sequence tie-breaker vs per-priority deque buckets",
+      "question": "Compare a priority heap with a monotonic sequence tie-breaker against per-priority FIFO deques if product requirements later add dynamic deadline-based priorities or starvation prevention (priority aging) for LOW-priority tasks.",
+      "strong_answer_signals": [
+        "Recognizes that fixed per-priority deques provide O(1) operations and natural FIFO for a small enum but do not generalize cleanly to arbitrary numeric deadlines without hierarchical timing wheels",
+        "Explains how a heap or weighted fair queuing / deficit round-robin / aging boost prevents indefinite LOW-priority starvation under sustained HIGH-priority load"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,113 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 2,
+    "d3_constraint_tension": 2,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 8,
+    "derived_tier": "MEDIUM",
+    "expert_baseline_minutes": 10,
+    "target_minutes": 30
+  },
+  "competencies": [
+    "circuit_breaker_state_machine_design",
+    "fault_classification_and_isolation",
+    "async_concurrency_and_cancellation_safety"
+  ],
+  "key_files": ["src/breaker.py", "src/client.py"],
+  "causal_chain": [
+    "Observed symptoms: bursts of 4xx client errors trip the circuit open, concurrent post-cooldown bursts stampede recovering upstreams, failed probes fail to back off for a fresh cooldown, and cancelled or 4xx probes corrupt recovery.",
+    "Client-layer classification defect: ResilientRpcClient.call reports every caught Exception (including ClientBadRequestError) to breaker.record_failure and leaves BaseException cancellations untracked.",
+    "Breaker state-machine defect: CircuitBreaker.before_request transitions OPEN to HALF_OPEN without bounding concurrent in-flight probes, record_failure does not refresh opened_at on HALF_OPEN re-open, and record_success does not reset consecutive_failures when transitioning back to CLOSED."
+  ],
+  "root_cause": "ResilientRpcClient misclassifies caller-side 4xx errors as upstream health faults and omits cancellation-safe probe lifecycle cleanup, while CircuitBreaker lacks concurrent HALF_OPEN probe admission tracking, fresh cooldown refresh on HALF_OPEN failure, and clean failure-streak reset on CLOSED recovery.",
+  "invariants": [
+    {
+      "id": "INV-FAULT-CLASSIFICATION",
+      "description": "Only UpstreamServiceError and UpstreamTimeoutError count as upstream failures; ClientBadRequestError propagates untouched without incrementing upstream failures, opening the circuit, or tripping HALF_OPEN.",
+      "verified_by_tests": [
+        "test_client_4xx_errors_never_trip_circuit_or_count_as_upstream_faults"
+      ]
+    },
+    {
+      "id": "INV-HALF-OPEN-CONCURRENCY",
+      "description": "During HALF_OPEN, at most half_open_max_probes concurrent upstream probes may execute simultaneously while excess callers fail fast with CircuitOpenError, and full concurrency is restored once half_open_success_threshold probes succeed.",
+      "verified_by_tests": [
+        "test_half_open_bounds_concurrent_probes_and_prevents_thundering_herd"
+      ]
+    },
+    {
+      "id": "INV-FRESH-COOLDOWN-AND-RESET",
+      "description": "Any upstream failure during HALF_OPEN immediately re-opens the circuit with a fresh cooldown_seconds window and resets half-open progress, while CLOSED successes and HALF_OPEN-to-CLOSED transitions reset consecutive upstream failures to zero.",
+      "verified_by_tests": [
+        "test_half_open_failure_reopens_with_fresh_cooldown_and_resets_progress",
+        "test_closed_success_resets_failure_streak_and_open_blocks_upstream"
+      ]
+    },
+    {
+      "id": "INV-PROBE-CLEANUP-SAFETY",
+      "description": "ClientBadRequestError and asyncio.CancelledError during an in-flight HALF_OPEN probe must release the occupied probe slot cleanly without re-opening or wedging HALF_OPEN.",
+      "verified_by_tests": [
+        "test_half_open_probe_cancellation_and_4xx_release_probe_slot_cleanly"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Explicit Finite-State Machine with Epoch-Scoped Probe Accounting",
+      "summary": "Track in-flight HALF_OPEN probe slots and state epochs explicitly inside CircuitBreaker (acquire_permission, record_success, record_upstream_failure, release_probe while preserving public method signatures), and drive fault classification and BaseException/finally cleanup from ResilientRpcClient.call.",
+      "tradeoffs": "Keeps state transitions explicit, synchronous, and easy to inspect in unit tests; splits exception classification across the client boundary and requires disciplined finally cleanup in callers.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Async Context-Manager Guard with Per-Cycle Semaphore Admission",
+      "summary": "Encapsulate state evaluation, non-blocking asyncio.Semaphore probe admission, exception classification, and cancellation-safe finally release inside an async context manager (CircuitBreaker.guard), keeping ResilientRpcClient.call thin.",
+      "tradeoffs": "Eliminates caller-side cleanup omission bugs by binding admission and release via async with, while coupling exception taxonomy into CircuitBreaker itself.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Disabling OPEN fail-fast rejections or raising thresholds to mask 4xx false outages",
+      "why_harmful": "Allows unhealthy upstream dependencies to suffer cascading load and timeouts instead of failing fast during genuine outages.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_closed_success_resets_failure_streak_and_open_blocks_upstream"
+    },
+    {
+      "pattern": "Fixing 4xx classification and cooldown refresh while omitting HALF_OPEN concurrent probe admission limits",
+      "why_harmful": "Triggers a thundering-herd probe storm the instant cooldown expires, immediately crashing a freshly recovering upstream service.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_half_open_bounds_concurrent_probes_and_prevents_thundering_herd"
+    },
+    {
+      "pattern": "Decrementing in-flight probe counters only in except Exception / success paths without BaseException/finally cleanup",
+      "why_harmful": "Client cancellations (asyncio.CancelledError) or 4xx responses leak probe slots permanently and wedge the circuit in HALF_OPEN.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_half_open_probe_cancellation_and_4xx_release_probe_slot_cleanly"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Compare how a caller-side 4xx validation error behaves versus a 5xx outage, and trace what happens when multiple coroutines hit the client at the exact moment cooldown expires.",
+    "tier_2_localization": "Trace both the exception-handling path in ResilientRpcClient.call and the state transitions across CircuitBreaker.before_request, record_success, and record_failure.",
+    "tier_3_mechanism": "Restrict breaker failure accounting to upstream faults only, bound concurrent in-flight HALF_OPEN probes atomically on admission with cancellation-safe slot release, refresh opened_at on HALF_OPEN failure, and reset consecutive failures on CLOSED recovery."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If a single CircuitBreaker instance is shared across multiple async workers and an in-flight HALF_OPEN probe from an earlier attempt finishes AFTER another concurrent probe already re-opened the circuit, how does your design prevent the stale probe from corrupting the new OPEN or HALF_OPEN cycle?",
+      "strong_answer_signals": [
+        "Recognizes the stale-probe race when half_open_max_probes > 1 and one probe re-opens the circuit while a sibling probe is still awaiting upstream",
+        "Proposes epoch/generation tagging per HALF_OPEN cycle or replacing a per-cycle semaphore so stale completions cannot decrement active counters or mutate the new state"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "Consecutive failure counting can fail to open a circuit under 80% error rates if every third request happens to succeed. How would you evolve this breaker toward a sliding-window error-rate model, and what trade-offs does that introduce?",
+      "strong_answer_signals": [
+        "Contrasts consecutive-failure counters (O(1) state, insensitive to interleaved partial outages) with count-based or time-bucketed ring buffers (detects partial degradation at the cost of minimum-volume gating and bucket memory)",
+        "Mentions minimum request volume thresholds to prevent low-traffic noise from tripping an error-rate breaker"
+      ]
+    }
+  ]
+}

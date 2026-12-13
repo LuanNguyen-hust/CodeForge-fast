@@ -1,0 +1,32 @@
+{
+  "slug": "py-job-queue-lease",
+  "title": "Fix Stale Worker Collisions and Infinite Retries in Background Job Queue",
+  "language": "python",
+  "difficulty": "MEDIUM",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 30,
+    "symptomPreview": "Slow workers returning after a timeout disrupt reclaimed jobs, while poison jobs retry indefinitely instead of reaching the dead-letter queue.",
+    "summary": "The background job queue coordinates worker delivery leases with visibility timeouts, lease extensions, retries, and dead-letter routing. Sequential happy-path delivery and basic retries pass, but production incidents involving stalled workers, poison payloads, and lease heartbeats corrupt active job ownership and exhaust worker capacity.",
+    "observedSymptoms": [
+      "When a worker stalls past the visibility timeout and another worker reclaims the job, delayed completion, failure, or heartbeat requests from the original worker still affect the job even though another worker owns the active attempt.",
+      "Workers whose lease deadline has already elapsed can still mark jobs completed or extend deadlines even before another worker reclaims the job.",
+      "Poison jobs that repeatedly fail or repeatedly time out across workers continue being redelivered past their configured attempt limit instead of moving to the dead-letter queue.",
+      "Lease heartbeat extensions accept zero or negative durations and succeed on jobs that are no longer actively leased, distorting delivery deadlines."
+    ],
+    "constraints": [
+      "Preserve visibility_timeout enforcement and all public method signatures on JobQueue, InMemoryJobStore, JobRecord, JobLease, and ManualClock.",
+      "Each delivery attempt returned by lease(worker_id) must increment attempt (1, 2, ..., max_attempts) and issue a distinct lease_token.",
+      "A job with max_attempts = N (N >= 1) may be leased at most N times total across both explicit nack() calls and visibility-timeout expirations. Calling nack() on attempt N must immediately transition the job to DEAD_LETTERED; letting attempt N expire at or past expires_at (clock.now() >= expires_at) must transition the job to DEAD_LETTERED (visible in dead_letter_jobs() and get_job()) and never lease it an (N+1)-th time.",
+      "ack(), nack(), and extend_lease() must verify that the job is currently IN_FLIGHT, the provided lease_token matches the active lease, and the lease has not expired (clock.now() < expires_at). Otherwise they must raise StaleLeaseError with zero state mutation.",
+      "extend_lease() with extra_seconds <= 0 must raise InvalidLeaseExtensionError without mutating state. A valid extension preserves the current attempt and lease_token and sets the updated expires_at to expires_at + extra_seconds.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

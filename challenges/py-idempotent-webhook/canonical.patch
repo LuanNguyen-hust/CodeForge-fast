@@ -1,0 +1,180 @@
+diff --git a/src/idempotency_store.py b/src/idempotency_store.py
+index 6961404..80ef2ae 100644
+--- a/src/idempotency_store.py
++++ b/src/idempotency_store.py
+@@ -1,9 +1,11 @@
+ from __future__ import annotations
+ 
++import asyncio
+ from dataclasses import dataclass
+ from typing import Dict, Optional
+ 
+ from src.clock import Clock
++from src.errors import PayloadConflictError
+ from src.models import DeliveryResult, IdempotencyRecord, IdempotencyStatus
+ 
+ 
+@@ -20,6 +22,7 @@ class IdempotencyStore:
+         self._clock = clock
+         self._default_ttl_seconds = default_ttl_seconds
+         self._records: Dict[str, IdempotencyRecord] = {}
++        self._inflight: Dict[str, asyncio.Event] = {}
+ 
+     def _evict_if_expired(self, key: str) -> Optional[IdempotencyRecord]:
+         rec = self._records.get(key)
+@@ -27,9 +30,15 @@ class IdempotencyStore:
+             return None
+         if rec.expires_at <= self._clock.now():
+             del self._records[key]
++            self._notify_waiters(key)
+             return None
+         return rec
+ 
++    def _notify_waiters(self, key: str) -> None:
++        ev = self._inflight.pop(key, None)
++        if ev is not None:
++            ev.set()
++
+     def get(self, key: str) -> Optional[IdempotencyRecord]:
+         return self._evict_if_expired(key)
+ 
+@@ -39,41 +48,52 @@ class IdempotencyStore:
+         fingerprint: str,
+         ttl_seconds: Optional[float] = None,
+     ) -> ClaimOutcome:
+-        existing = self._evict_if_expired(key)
+-        if existing is not None:
+-            if existing.status in (IdempotencyStatus.COMPLETED, IdempotencyStatus.FAILED):
+-                return ClaimOutcome(acquired=False, existing_record=existing)
++        while True:
++            existing = self._evict_if_expired(key)
++            if existing is not None:
++                if existing.fingerprint != fingerprint:
++                    raise PayloadConflictError(
++                        f"Idempotency key '{key}' was already used with a different payload"
++                    )
++                if existing.status in (IdempotencyStatus.COMPLETED, IdempotencyStatus.FAILED):
++                    return ClaimOutcome(acquired=False, existing_record=existing)
++                waiter = self._inflight.get(key)
++                if waiter is not None:
++                    await waiter.wait()
++                    continue
+ 
+-        now = self._clock.now()
+-        ttl = ttl_seconds if ttl_seconds is not None else self._default_ttl_seconds
+-        self._records[key] = IdempotencyRecord(
+-            key=key,
+-            fingerprint=fingerprint,
+-            status=IdempotencyStatus.IN_PROGRESS,
+-            expires_at=now + ttl,
+-            created_at=now,
+-        )
+-        return ClaimOutcome(acquired=True)
++            now = self._clock.now()
++            ttl = ttl_seconds if ttl_seconds is not None else self._default_ttl_seconds
++            self._records[key] = IdempotencyRecord(
++                key=key,
++                fingerprint=fingerprint,
++                status=IdempotencyStatus.IN_PROGRESS,
++                expires_at=now + ttl,
++                created_at=now,
++            )
++            self._inflight[key] = asyncio.Event()
++            return ClaimOutcome(acquired=True)
+ 
+     async def mark_completed(self, key: str, result: DeliveryResult) -> None:
+         rec = self._records.get(key)
+-        if rec is None:
+-            return
+-        rec.status = IdempotencyStatus.COMPLETED
+-        rec.result = result
++        if rec is not None:
++            rec.status = IdempotencyStatus.COMPLETED
++            rec.result = result
++        self._notify_waiters(key)
+ 
+     async def mark_failed(self, key: str, reason: str) -> None:
+         rec = self._records.get(key)
+-        if rec is None:
+-            return
+-        rec.status = IdempotencyStatus.FAILED
+-        rec.error_reason = reason
+-        rec.result = DeliveryResult(
+-            idempotency_key=key,
+-            status="DECLINED",
+-            error_reason=reason,
+-            replayed=False,
+-        )
++        if rec is not None:
++            rec.status = IdempotencyStatus.FAILED
++            rec.error_reason = reason
++            rec.result = DeliveryResult(
++                idempotency_key=key,
++                status="DECLINED",
++                error_reason=reason,
++                replayed=False,
++            )
++        self._notify_waiters(key)
+ 
+     async def release(self, key: str) -> None:
+         self._records.pop(key, None)
++        self._notify_waiters(key)
+diff --git a/src/processor.py b/src/processor.py
+index ce55811..f05fa5d 100644
+--- a/src/processor.py
++++ b/src/processor.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ import hashlib
+ import json
+ 
+-from src.errors import PermanentDeclineError, TransientGatewayError
++from src.errors import InsufficientBalanceError, PermanentDeclineError, TransientGatewayError
+ from src.gateway import PaymentGateway
+ from src.idempotency_store import IdempotencyStore
+ from src.ledger import AccountLedger
+@@ -69,13 +69,12 @@ class WebhookProcessor:
+                 replayed=True,
+             )
+ 
+-        self._ledger.record_debit(
+-            event.account_id,
+-            event.amount_cents,
+-            reference=event.idempotency_key,
+-        )
+-
+         try:
++            if self._ledger.available_balance_of(event.account_id) < event.amount_cents:
++                raise InsufficientBalanceError(
++                    f"Insufficient funds for account {event.account_id}"
++                )
++
+             charge_id = await self._gateway.charge(
+                 idempotency_key=event.idempotency_key,
+                 account_id=event.account_id,
+@@ -83,16 +82,25 @@ class WebhookProcessor:
+                 currency=event.currency,
+             )
+         except (TransientGatewayError, PermanentDeclineError) as exc:
+-            await self._store.mark_failed(event.idempotency_key, str(exc))
+             if self._retry_policy.is_retryable(exc):
++                await self._store.release(event.idempotency_key)
+                 raise
++            await self._store.mark_failed(event.idempotency_key, str(exc))
+             return DeliveryResult(
+                 idempotency_key=event.idempotency_key,
+                 status="DECLINED",
+                 error_reason=str(exc),
+                 replayed=False,
+             )
++        except BaseException:
++            await self._store.release(event.idempotency_key)
++            raise
+ 
++        self._ledger.record_debit(
++            event.account_id,
++            event.amount_cents,
++            reference=event.idempotency_key,
++        )
+         result = DeliveryResult(
+             idempotency_key=event.idempotency_key,
+             status="CHARGED",

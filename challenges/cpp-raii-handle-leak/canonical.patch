@@ -1,0 +1,57 @@
+diff --git a/src/segment_writer.cpp b/src/segment_writer.cpp
+index aff4ace..3242b0d 100644
+--- a/src/segment_writer.cpp
++++ b/src/segment_writer.cpp
+@@ -4,13 +4,41 @@
+ 
+ namespace storage {
+ 
++namespace {
++
++class ScopedHandle {
++public:
++    explicit ScopedHandle(HandlePool& pool)
++        : pool_(pool), handle_(pool.acquire()) {}
++
++    ~ScopedHandle() noexcept {
++        try {
++            pool_.release(handle_);
++        } catch (...) {
++        }
++    }
++
++    ScopedHandle(const ScopedHandle&) = delete;
++    ScopedHandle& operator=(const ScopedHandle&) = delete;
++    ScopedHandle(ScopedHandle&&) = delete;
++    ScopedHandle& operator=(ScopedHandle&&) = delete;
++
++    int get() const noexcept { return handle_; }
++
++private:
++    HandlePool& pool_;
++    int handle_;
++};
++
++}  // namespace
++
+ SegmentWriter::SegmentWriter(HandlePool& pool,
+                              RecordEncoder& encoder,
+                              std::size_t max_payload_bytes)
+     : pool_(pool), encoder_(encoder), max_payload_bytes_(max_payload_bytes) {}
+ 
+ WriteResult SegmentWriter::write_record(const SegmentRecord& record) {
+-    const int handle = pool_.acquire();
++    ScopedHandle handle(pool_);
+ 
+     if (record.key.empty()) {
+         return WriteResult{false, -1, 0};
+@@ -25,8 +53,7 @@ WriteResult SegmentWriter::write_record(const SegmentRecord& record) {
+     ++committed_count_;
+     total_bytes_written_ += framed.size();
+ 
+-    pool_.release(handle);
+-    return WriteResult{true, handle, framed.size()};
++    return WriteResult{true, handle.get(), framed.size()};
+ }
+ 
+ std::size_t SegmentWriter::committed_count() const noexcept {

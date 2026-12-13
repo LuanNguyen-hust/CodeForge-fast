@@ -1,0 +1,209 @@
+diff --git a/include/sched/queue.hpp b/include/sched/queue.hpp
+index 25d7343..1f482ae 100644
+--- a/include/sched/queue.hpp
++++ b/include/sched/queue.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include <condition_variable>
+ #include <cstddef>
++#include <cstdint>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -22,15 +23,32 @@ public:
+ 
+     void close();
+     std::size_t clear_and_close();
++    std::vector<ScheduledTask> cancel_and_close();
+ 
+     [[nodiscard]] std::size_t size() const;
+     [[nodiscard]] std::size_t max_size() const noexcept { return max_size_; }
+ 
+ private:
++    enum class State {
++        RUNNING,
++        DRAINING,
++        STOPPED,
++    };
++
++    struct QueueEntry {
++        ScheduledTask task;
++        std::uint64_t seq{0};
++    };
++
+     struct PriorityCompare {
+-        bool operator()(const std::shared_ptr<ScheduledTask>& lhs,
+-                        const std::shared_ptr<ScheduledTask>& rhs) const noexcept {
+-            return static_cast<int>(lhs->priority) < static_cast<int>(rhs->priority);
++        bool operator()(const std::shared_ptr<QueueEntry>& lhs,
++                        const std::shared_ptr<QueueEntry>& rhs) const noexcept {
++            const int lhs_prio = static_cast<int>(lhs->task.priority);
++            const int rhs_prio = static_cast<int>(rhs->task.priority);
++            if (lhs_prio != rhs_prio) {
++                return lhs_prio < rhs_prio;
++            }
++            return lhs->seq > rhs->seq;
+         }
+     };
+ 
+@@ -38,9 +56,10 @@ private:
+     mutable std::mutex mutex_;
+     std::condition_variable not_empty_;
+     std::condition_variable not_full_;
+-    bool closed_{false};
+-    std::priority_queue<std::shared_ptr<ScheduledTask>,
+-                        std::vector<std::shared_ptr<ScheduledTask>>,
++    State state_{State::RUNNING};
++    std::uint64_t next_seq_{0};
++    std::priority_queue<std::shared_ptr<QueueEntry>,
++                        std::vector<std::shared_ptr<QueueEntry>>,
+                         PriorityCompare>
+         heap_;
+ };
+diff --git a/src/queue.cpp b/src/queue.cpp
+index 1b74e63..63e07d4 100644
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -15,52 +15,67 @@ BoundedPriorityQueue::BoundedPriorityQueue(std::size_t max_size) : max_size_(max
+ 
+ void BoundedPriorityQueue::push(ScheduledTask task) {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    not_full_.wait(lock, [this]() { return closed_ || heap_.size() < max_size_; });
+-    if (closed_) {
++    if (state_ != State::RUNNING) {
+         throw SchedulerStoppedError("Scheduler is stopped");
+     }
+-    heap_.push(std::make_shared<ScheduledTask>(std::move(task)));
++    if (state_ != State::RUNNING) {
++        throw SchedulerStoppedError("Scheduler is stopped");
++    }
++    heap_.push(std::make_shared<QueueEntry>(QueueEntry{std::move(task), next_seq_++}));
+     not_empty_.notify_one();
+ }
+ 
+ void BoundedPriorityQueue::try_push(ScheduledTask task) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (closed_) {
++    if (state_ != State::RUNNING) {
+         throw SchedulerStoppedError("Scheduler is stopped");
+     }
+-    if (heap_.size() >= max_size_) {
+-        throw QueueFullError("Scheduler queue is full");
+-    }
+-    heap_.push(std::make_shared<ScheduledTask>(std::move(task)));
++    heap_.push(std::make_shared<QueueEntry>(QueueEntry{std::move(task), next_seq_++}));
+     not_empty_.notify_one();
+ }
+ 
+ std::optional<ScheduledTask> BoundedPriorityQueue::pop() {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    not_empty_.wait(lock, [this]() { return closed_ || !heap_.empty(); });
+-    if (closed_) {
++    not_empty_.wait(lock, [this]() {
++        return state_ == State::STOPPED || !heap_.empty() || state_ == State::DRAINING;
++    });
++    if (state_ == State::STOPPED || (state_ == State::DRAINING && heap_.empty())) {
+         return std::nullopt;
+     }
+     auto top = heap_.top();
+     heap_.pop();
+-    return std::move(*top);
++    not_full_.notify_one();
++    return std::move(top->task);
+ }
+ 
+ void BoundedPriorityQueue::close() {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    closed_ = true;
++    if (state_ == State::RUNNING) {
++        state_ = State::DRAINING;
++    }
+     not_empty_.notify_all();
++    not_full_.notify_all();
+ }
+ 
+ std::size_t BoundedPriorityQueue::clear_and_close() {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    closed_ = true;
+-    const std::size_t dropped = heap_.size();
+-    while (!heap_.empty()) {
+-        heap_.pop();
++    return cancel_and_close().size();
++}
++
++std::vector<ScheduledTask> BoundedPriorityQueue::cancel_and_close() {
++    std::vector<ScheduledTask> cancelled;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        state_ = State::STOPPED;
++        cancelled.reserve(heap_.size());
++        while (!heap_.empty()) {
++            auto top = heap_.top();
++            heap_.pop();
++            cancelled.push_back(std::move(top->task));
++        }
++        not_empty_.notify_all();
++        not_full_.notify_all();
+     }
+-    not_empty_.notify_one();
+-    return dropped;
++    return cancelled;
+ }
+ 
+ std::size_t BoundedPriorityQueue::size() const {
+diff --git a/src/scheduler.cpp b/src/scheduler.cpp
+index 18a2ed8..142d2d4 100644
+--- a/src/scheduler.cpp
++++ b/src/scheduler.cpp
+@@ -1,5 +1,6 @@
+ #include "sched/scheduler.hpp"
+ 
++#include <exception>
+ #include <stdexcept>
+ #include <utility>
+ 
+@@ -56,8 +57,12 @@ void TaskScheduler::shutdown_graceful() {
+ }
+ 
+ void TaskScheduler::shutdown_now() {
+-    const std::size_t dropped = queue_.clear_and_close();
+-    cancelled_.fetch_add(dropped, std::memory_order_relaxed);
++    std::vector<ScheduledTask> cancelled_tasks = queue_.cancel_and_close();
++    for (auto& task : cancelled_tasks) {
++        task.promise.set_exception(
++            std::make_exception_ptr(TaskCancelledError("Task cancelled during immediate shutdown")));
++    }
++    cancelled_.fetch_add(cancelled_tasks.size(), std::memory_order_relaxed);
+     join_workers();
+ }
+ 
+@@ -71,19 +76,20 @@ TaskMetrics TaskScheduler::metrics() const noexcept {
+ }
+ 
+ void TaskScheduler::worker_loop() {
+-    try {
+-        while (true) {
+-            auto maybe_task = queue_.pop();
+-            if (!maybe_task.has_value()) {
+-                break;
+-            }
+-            ScheduledTask task = std::move(*maybe_task);
++    while (true) {
++        auto maybe_task = queue_.pop();
++        if (!maybe_task.has_value()) {
++            break;
++        }
++        ScheduledTask task = std::move(*maybe_task);
++        try {
+             int value = task.fn();
+             task.promise.set_value(value);
+             completed_.fetch_add(1, std::memory_order_relaxed);
++        } catch (...) {
++            task.promise.set_exception(std::current_exception());
++            failed_.fetch_add(1, std::memory_order_relaxed);
+         }
+-    } catch (...) {
+-        failed_.fetch_add(1, std::memory_order_relaxed);
+     }
+ }
+ 

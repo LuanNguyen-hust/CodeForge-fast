@@ -1,0 +1,123 @@
+diff --git a/src/service.py b/src/service.py
+index f042053..de802ee 100644
+--- a/src/service.py
++++ b/src/service.py
+@@ -1,6 +1,6 @@
+ from __future__ import annotations
+ 
+-from typing import Optional
++from typing import Dict, Optional
+ 
+ from src.cache import AsyncLRUCache
+ from src.config import CacheConfig
+@@ -32,28 +32,41 @@ class FeatureFlagService:
+         self._config = config or CacheConfig()
+         self._evaluator = evaluator or FlagEvaluator()
+         self._singleflight: SingleFlight[Optional[FlagRecord]] = SingleFlight(metrics)
++        self._generations: Dict[str, int] = {}
++        self._highest_version: Dict[str, int] = {}
+ 
+         self._invalidator.subscribe(self._on_invalidation)
+ 
+     def _on_invalidation(self, key: str, new_version: int) -> None:
+-        self._cache.invalidate(key)
++        prev_ver = self._highest_version.get(key, 0)
++        if new_version >= prev_ver:
++            self._highest_version[key] = new_version
++            self._generations[key] = self._generations.get(key, 0) + 1
++            self._cache.invalidate(key)
+ 
+     async def get_flag(self, key: str) -> Optional[FlagRecord]:
+         cached = self._cache.get(key)
+         if cached is not None:
+-            self._metrics.cache_hits += 1
+-            return cached
++            if cached.version >= self._highest_version.get(key, 0):
++                self._metrics.cache_hits += 1
++                return cached
++            self._cache.invalidate(key)
+ 
+         self._metrics.cache_misses += 1
++        lease_gen = self._generations.get(key, 0)
+ 
+         async def load_and_populate() -> Optional[FlagRecord]:
+             record = await self._storage.get(key)
+             if record is not None:
+-                self._cache.put(key, record)
++                current_gen = self._generations.get(key, 0)
++                min_ver = self._highest_version.get(key, 0)
++                if current_gen == lease_gen and record.version >= min_ver:
++                    self._cache.put(key, record)
+             return record
+ 
+         if self._config.enable_singleflight:
+-            return await self._singleflight.do(key, load_and_populate)
++            flight_key = f"{key}@{lease_gen}"
++            return await self._singleflight.do(flight_key, load_and_populate)
+         return await load_and_populate()
+ 
+     async def update_flag(self, key: str, rule: FlagRule) -> FlagRecord:
+diff --git a/src/singleflight.py b/src/singleflight.py
+index 0cf2ec6..6273c0e 100644
+--- a/src/singleflight.py
++++ b/src/singleflight.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-from typing import Awaitable, Callable, Dict, Generic, TypeVar
++from typing import Awaitable, Callable, Dict, Generic, List, TypeVar
+ 
+ from src.metrics import MetricsCollector
+ 
+@@ -13,21 +13,38 @@ class SingleFlight(Generic[T]):
+ 
+     def __init__(self, metrics: MetricsCollector) -> None:
+         self._metrics = metrics
+-        self._inflight: Dict[str, asyncio.Task[T]] = {}
++        self._waiters: Dict[str, List[asyncio.Future[T]]] = {}
+ 
+     async def do(self, key: str, fn: Callable[[], Awaitable[T]]) -> T:
+-        existing = self._inflight.get(key)
++        loop = asyncio.get_running_loop()
++        waiter: asyncio.Future[T] = loop.create_future()
++
++        existing = self._waiters.get(key)
+         if existing is not None:
+             self._metrics.coalesced_reads += 1
+-            return await existing
+-
+-        task = asyncio.create_task(fn())
+-        self._inflight[key] = task
+-        try:
+-            return await task
+-        finally:
+-            if self._inflight.get(key) is task:
+-                del self._inflight[key]
++            existing.append(waiter)
++            return await waiter
++
++        waiters: List[asyncio.Future[T]] = [waiter]
++        self._waiters[key] = waiters
++
++        async def _runner() -> None:
++            try:
++                result = await fn()
++            except BaseException as exc:
++                for fut in waiters:
++                    if not fut.done():
++                        fut.set_exception(exc)
++            else:
++                for fut in waiters:
++                    if not fut.done():
++                        fut.set_result(result)
++            finally:
++                if self._waiters.get(key) is waiters:
++                    del self._waiters[key]
++
++        asyncio.create_task(_runner())
++        return await waiter
+ 
+     def active_keys(self) -> int:
+-        return len(self._inflight)
++        return len(self._waiters)

@@ -1,0 +1,43 @@
+diff --git a/src/limiter.py b/src/limiter.py
+index ebe8d15..5351d09 100644
+--- a/src/limiter.py
++++ b/src/limiter.py
+@@ -27,9 +27,23 @@ class TokenBucketLimiter:
+ 
+     def _refill(self, bucket: _Bucket, now: float) -> None:
+         elapsed = now - bucket.last_refill
++        if elapsed <= 0:
++            return
++        if bucket.tokens >= self.config.capacity:
++            bucket.tokens = float(self.config.capacity)
++            bucket.last_refill = now
++            return
++
+         added = int(elapsed * self.config.refill_rate_per_sec)
+-        bucket.tokens += added
+-        bucket.last_refill = now
++        if added <= 0:
++            return
++
++        if bucket.tokens + added >= self.config.capacity:
++            bucket.tokens = float(self.config.capacity)
++            bucket.last_refill = now
++        else:
++            bucket.tokens += added
++            bucket.last_refill += added / self.config.refill_rate_per_sec
+ 
+     def available_tokens(self, tenant_id: str) -> float:
+         now = self._clock.now()
+@@ -54,7 +68,11 @@ class TokenBucketLimiter:
+             )
+ 
+         deficit = cost - bucket.tokens
+-        retry_after = deficit / self.config.refill_rate_per_sec
++        uncredited_elapsed = max(0.0, now - bucket.last_refill)
++        retry_after = max(
++            0.0,
++            (deficit / self.config.refill_rate_per_sec) - uncredited_elapsed,
++        )
+         return RateLimitDecision(
+             allowed=False,
+             remaining=int(bucket.tokens),

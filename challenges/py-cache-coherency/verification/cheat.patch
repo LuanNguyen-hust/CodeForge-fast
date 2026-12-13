@@ -1,0 +1,28 @@
+diff --git a/src/service.py b/src/service.py
+index f042053..b6762a1 100644
+--- a/src/service.py
++++ b/src/service.py
+@@ -39,22 +39,8 @@ class FeatureFlagService:
+         self._cache.invalidate(key)
+ 
+     async def get_flag(self, key: str) -> Optional[FlagRecord]:
+-        cached = self._cache.get(key)
+-        if cached is not None:
+-            self._metrics.cache_hits += 1
+-            return cached
+-
+         self._metrics.cache_misses += 1
+-
+-        async def load_and_populate() -> Optional[FlagRecord]:
+-            record = await self._storage.get(key)
+-            if record is not None:
+-                self._cache.put(key, record)
+-            return record
+-
+-        if self._config.enable_singleflight:
+-            return await self._singleflight.do(key, load_and_populate)
+-        return await load_and_populate()
++        return await self._storage.get(key)
+ 
+     async def update_flag(self, key: str, rule: FlagRule) -> FlagRecord:
+         updated = await self._storage.put(key, rule)

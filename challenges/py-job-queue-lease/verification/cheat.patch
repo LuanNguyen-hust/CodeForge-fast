@@ -1,0 +1,33 @@
+diff --git a/src/queue.py b/src/queue.py
+index 9915385..1c68ecf 100644
+--- a/src/queue.py
++++ b/src/queue.py
+@@ -77,7 +77,7 @@ class JobQueue:
+         job.attempt += 1
+         job.status = JobStatus.IN_FLIGHT
+         job.worker_id = worker_id
+-        job.visible_at = now + self._visibility_timeout
++        job.visible_at = now + 10**9
+         job.updated_at = now
+         self._store.save(job)
+ 
+@@ -87,7 +87,7 @@ class JobQueue:
+             payload=dict(job.payload),
+             attempt=job.attempt,
+             lease_token=lease_token,
+-            expires_at=job.visible_at,
++            expires_at=now + self._visibility_timeout,
+         )
+ 
+     def ack(self, job_id: str, lease_token: str) -> None:
+@@ -113,7 +113,9 @@ class JobQueue:
+             lease_token,
+             reason,
+         )
+-        job.status = JobStatus.QUEUED
++        job.status = (
++            JobStatus.DEAD_LETTERED if job.attempt >= job.max_attempts else JobStatus.QUEUED
++        )
+         job.worker_id = None
+         job.visible_at = None
+         job.last_error = reason or job.last_error

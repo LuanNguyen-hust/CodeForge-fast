@@ -1,0 +1,30 @@
+{
+  "slug": "py-pagination-cursor",
+  "title": "Fix Missing Records in Paginated Audit Feed Exports",
+  "language": "python",
+  "difficulty": "EASY",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 15,
+    "symptomPreview": "Compliance exports walking the paginated audit feed silently omit records during high-throughput write bursts.",
+    "summary": "The audit feed service exposes chronologically ordered activity logs through cursor-based pagination. Low-volume smoke tests paginate every page cleanly, but automated compliance exports running against bursty production traffic finish with fewer events than were stored.",
+    "observedSymptoms": [
+      "Paginating a steady stream of spaced-out audit events returns every record in order and terminates cleanly.",
+      "During high-throughput write bursts where multiple audit events are recorded in the same millisecond, walking every page until has_more is False omits persisted records.",
+      "Re-running the export with a different page limit changes which burst records disappear, while all events remain present in the backing store."
+    ],
+    "constraints": [
+      "Order audit events deterministically ascending by (created_at, event_id).",
+      "Walking pages from start to finish with any positive limit must yield every persisted event exactly once with zero skips and zero duplicates, even when many events share identical created_at timestamps across page boundaries.",
+      "Each PageResult must contain at most limit items, set has_more=False and next_cursor=None on the final page (including exact-multiple totals such as 10 events with limit=5), raise ValueError when limit <= 0, and raise InvalidCursorError for malformed cursors.",
+      "Inserting earlier historical events (smaller created_at, or identical created_at with lexicographically smaller event_id) between page requests must not cause subsequent pages to repeat items already returned on earlier pages.",
+      "Preserve AuditFeedService.list_events(limit=..., cursor=...) -> PageResult, EventStore, AuditEvent, PageResult, and InvalidCursorError public signatures, and do not modify pyproject.toml or hidden_tests/."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

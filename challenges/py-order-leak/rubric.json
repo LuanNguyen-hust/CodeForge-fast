@@ -1,0 +1,84 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 1,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 1,
+    "d4_solution_openness": 1,
+    "total_difficulty_score": 4,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 5,
+    "target_minutes": 15
+  },
+  "competencies": [
+    "resource_lifecycle_hygiene",
+    "exception_path_debugging"
+  ],
+  "key_files": ["src/order_service.py", "src/db.py"],
+  "causal_chain": [
+    "Observed symptom: concurrent mixed checkout requests exhaust the 5-slot connection pool and trigger TimeoutError.",
+    "Root cause: OrderService.process_order acquires a pooled connection before validating order.amount and lacks try/finally cleanup on early return or database exception."
+  ],
+  "root_cause": "OrderService.process_order acquires a ConnectionPool lease before rejecting non-positive order amounts and does not guard conn.execute() with try/finally, leaking semaphore leases on both early returns and database exceptions.",
+  "invariants": [
+    {
+      "id": "INV-POOL-LEAK",
+      "description": "Rejected orders under concurrent load must never leak pool leases and must leave pool capacity fixed at 5 with active_leases returning to 0.",
+      "verified_by_tests": ["test_concurrent_orders_with_validation_failures"]
+    },
+    {
+      "id": "INV-DB-EXCEPTION-CLEANUP",
+      "description": "Database execution exceptions must propagate to callers while still releasing the acquired connection lease.",
+      "verified_by_tests": ["test_db_execution_error_releases_connection_lease"]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Try-Finally Guard Around Acquired Connection",
+      "summary": "Acquire the connection and wrap validation plus conn.execute() inside try/finally calling conn.close().",
+      "tradeoffs": "Minimal localized diff; slightly acquires a connection for invalid orders unless validation is also moved before acquire().",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Fail-Fast Pre-Validation Plus Try-Finally or Async Context Manager",
+      "summary": "Reject invalid order.amount before acquiring a pool slot, and wrap conn.execute() in try/finally (or an async context manager on ConnectionPool) so DB exceptions also release the lease.",
+      "tradeoffs": "Avoids wasting pool slots on invalid requests under load while preserving exception safety.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Enlarging ConnectionPool.max_connections to mask the lease leak",
+      "why_harmful": "Only delays exhaustion in production and exhausts real database connection limits.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_concurrent_orders_with_validation_failures"
+    },
+    {
+      "pattern": "Moving amount validation above acquire() without try/finally around conn.execute()",
+      "why_harmful": "Still leaks pooled connections whenever database queries raise runtime errors.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_db_execution_error_releases_connection_lease"
+    },
+    {
+      "pattern": "Invoking banned shell or dynamic eval calls to tamper with execution",
+      "why_harmful": "Breaks sandbox security contract.",
+      "enforced_by": "GATE_2_AST",
+      "test_or_rule_ref": "os.system"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Look at how many connections the pool permits simultaneously and trace what happens to pool capacity when requests fail or return early.",
+    "tier_2_localization": "Trace every exit path out of OrderService.process_order once a connection has been acquired from the pool.",
+    "tier_3_mechanism": "An async semaphore lease must be released deterministically on every return and exception path, not only at the end of the happy path."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If 90% of incoming traffic during a bot attack sends malformed orders (amount <= 0), how does your fix behave under load compared to validating before acquiring a pool connection?",
+      "strong_answer_signals": [
+        "Recognizes that acquiring a pool slot before cheap input validation wastes pool throughput and increases tail latency for valid users",
+        "Notes that validating before acquire() still requires try/finally or a context manager around conn.execute() for database errors"
+      ]
+    }
+  ]
+}

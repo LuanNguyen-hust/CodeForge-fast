@@ -1,0 +1,14 @@
+diff --git a/src/processor.py b/src/processor.py
+index ce55811..effa302 100644
+--- a/src/processor.py
++++ b/src/processor.py
+@@ -83,7 +83,8 @@ class WebhookProcessor:
+                 currency=event.currency,
+             )
+         except (TransientGatewayError, PermanentDeclineError) as exc:
+-            await self._store.mark_failed(event.idempotency_key, str(exc))
++            self._ledger.credit(event.account_id, event.amount_cents, reference=event.idempotency_key)
++            await self._store.release(event.idempotency_key)
+             if self._retry_policy.is_retryable(exc):
+                 raise
+             return DeliveryResult(

@@ -1,0 +1,32 @@
+{
+  "slug": "py-config-overlay",
+  "title": "Fix Multi-Tenant Policy Leakage in Configuration Resolver",
+  "language": "python",
+  "difficulty": "EASY",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 18,
+    "symptomPreview": "After an enterprise tenant resolves elevated rate limits or custom CORS origins, unrelated free-tier tenants begin inheriting those enterprise settings.",
+    "summary": "The SaaS configuration service computes effective tenant policies by layering per-tenant and per-request overrides on top of baseline defaults. Single-tenant checks look normal, but in multi-tenant production traffic, elevated quotas and custom origins from one customer bleed into other tenants, and downstream callers modifying their returned policy object unexpectedly alter subsequent lookups.",
+    "observedSymptoms": [
+      "Single-tenant default lookups and simple top-level plan overrides behave normally in smoke tests.",
+      "After an enterprise tenant resolves a custom rate-limit quota, subsequent free-tier tenant lookups receive the enterprise quota instead of the free-tier default.",
+      "Adding a custom allowed CORS origin for one customer causes unrelated tenants to expose that origin as well.",
+      "When a caller modifies a policy object it received or updates an override dictionary it previously registered, later policy resolutions reflect those unintended edits."
+    ],
+    "constraints": [
+      "Nested dictionary overrides must perform recursive deep merging so overriding a nested key (such as limits.requests_per_minute or limits.burst.enabled) preserves all unspecified sibling defaults (such as limits.max_payload_kb and limits.burst.multiplier).",
+      "List overrides (such as security.allowed_origins or webhooks.events in an override dictionary) must replace the target list with a fresh isolated copy, while PolicyResolver.add_allowed_origin(tenant_id, origin) must append the origin for that tenant only (deduplicated) without affecting base defaults or other tenants.",
+      "Mutating any dictionary or list returned by resolve() or add_allowed_origin(), or mutating dictionaries or lists passed into set_override() or runtime_overrides after the call, must not affect DEFAULT_POLICY, stored registry state, or any other tenant's resolved policy.",
+      "Precedence order must strictly follow base_policy < registered tenant override < runtime_overrides.",
+      "Preserve the public class and method signatures of PolicyResolver and TenantOverrideRegistry.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

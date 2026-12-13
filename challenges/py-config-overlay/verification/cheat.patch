@@ -1,0 +1,49 @@
+diff --git a/src/resolver.py b/src/resolver.py
+index 007465f..e9d4066 100644
+--- a/src/resolver.py
++++ b/src/resolver.py
+@@ -7,13 +7,8 @@ from src.registry import TenantOverrideRegistry
+ 
+ 
+ def _apply_overrides(target: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+-    """Merge sparse override keys into target policy dictionary."""
+-    for key, value in overrides.items():
+-        if key in target and isinstance(target[key], dict) and isinstance(value, dict):
+-            target[key].update(value)
+-        else:
+-            target[key] = value
+-    return target
++    """Shallow-merge top-level override keys without mutating nested dicts in place."""
++    return {**target, **overrides}
+ 
+ 
+ class PolicyResolver:
+@@ -37,22 +32,21 @@ class PolicyResolver:
+ 
+         tenant_override = self.registry.get_override(tenant_id)
+         if tenant_override:
+-            _apply_overrides(merged, tenant_override)
++            merged = _apply_overrides(merged, tenant_override)
+ 
+         if runtime_overrides:
+-            _apply_overrides(merged, runtime_overrides)
++            merged = _apply_overrides(merged, runtime_overrides)
+ 
+         return merged
+ 
+     def add_allowed_origin(self, tenant_id: str, origin: str) -> dict[str, Any]:
+         """Append an allowed origin for a single tenant (deduplicated) and return its effective policy."""
+         policy = self.resolve(tenant_id)
+-        origins = policy["security"]["allowed_origins"]
++        origins = list(policy["security"]["allowed_origins"])
+         if origin not in origins:
+             origins.append(origin)
+ 
+-        override = self.registry.get_override(tenant_id) or {}
+-        security_override = override.setdefault("security", {})
+-        security_override["allowed_origins"] = origins
++        override = dict(self.registry.get_override(tenant_id) or {})
++        override["security"] = {"allowed_origins": origins}
+         self.registry.set_override(tenant_id, override)
+-        return policy
++        return self.resolve(tenant_id)

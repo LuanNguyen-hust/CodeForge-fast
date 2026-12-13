@@ -1,0 +1,116 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 3,
+    "d2_state_complexity": 3,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 3,
+    "total_difficulty_score": 12,
+    "derived_tier": "HARD",
+    "expert_baseline_minutes": 15,
+    "target_minutes": 45
+  },
+  "competencies": [
+    "distributed_locking_and_fencing_tokens",
+    "async_waiter_handoff_and_cancellation_safety",
+    "concurrency_isolation_and_sla_preservation"
+  ],
+  "key_files": [
+    "src/lease_service.py",
+    "src/storage.py",
+    "src/coordinator.py"
+  ],
+  "causal_chain": [
+    "Observed symptoms: paused workers silently regress committed storage payloads, disrupt successor locks on cleanup or renewal, and leave queued peers hung after waiter cancellations.",
+    "Fencing & ownership hazard: VersionedStorage.write() validates only positivity without tracking per-resource monotonic fencing tokens, while LeaseService.renew() and release() key solely on resource_id without checking active owner_id, fencing_token, or expiration — and StorageCoordinator.update_resource() cleanup fails to isolate stale LeaseOwnershipError from FencingViolationError.",
+    "Waiter handoff hazard: LeaseService.release() dequeues a single waiter future without skipping cancelled/timed-out entries, and acquire() does not forward wakeups when a signalled waiter cancels before taking ownership."
+  ],
+  "root_cause": "The storage layer does not enforce per-resource monotonic fencing tokens against delayed stale writes, the lease layer omits owner/token/expiry verification on renewal and release (coupled with unguarded coordinator cleanup), and the per-resource waiter queue drops wakeups when queued callers cancel or time out.",
+  "invariants": [
+    {
+      "id": "INV-MONOTONIC-FENCING",
+      "description": "A paused worker whose lease expired and was superseded by a newer committed write must fail with FencingViolationError without mutating stored data or revoking any active successor lease, including when the write RPC is delayed in transit.",
+      "verified_by_tests": [
+        "test_paused_worker_cannot_overwrite_newer_lease_holder_or_revoke_active_lease"
+      ]
+    },
+    {
+      "id": "INV-OWNER-CHECKED-LEASE-LIFECYCLE",
+      "description": "Renewing or releasing an expired, superseded, or mismatched-owner lease must raise LeaseOwnershipError with zero mutation to any active holder's lease or operational counters.",
+      "verified_by_tests": [
+        "test_stale_renew_and_release_never_affect_new_holder"
+      ]
+    },
+    {
+      "id": "INV-WAITER-HANDOFF-AND-MUTEX",
+      "description": "Cancelling or timing out a queued waiter (before or immediately upon release) must preserve wakeup handoff to remaining waiters while maintaining strict per-resource mutual exclusion and clean exception-path release.",
+      "verified_by_tests": [
+        "test_waiter_cancellation_preserves_handoff_and_mutual_exclusion"
+      ]
+    },
+    {
+      "id": "INV-DISJOINT-RESOURCE-CONCURRENCY",
+      "description": "Updates on disjoint resource_ids must execute concurrently without global serialization, and fencing monotonicity must be isolated per resource_id.",
+      "verified_by_tests": [
+        "test_disjoint_resources_execute_concurrently_without_global_lock"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "FIFO Future-Queue Handoff with Cancellation Forwarding + Storage Fence Map",
+      "summary": "Keep a per-resource FIFO deque of waiter Futures in LeaseService that prunes cancelled/timed-out entries and forwards wakeups if a signalled waiter cancels before claiming; verify active owner_id, fencing_token, and non-expiry in renew()/release(); enforce per-resource highest fencing token in VersionedStorage.write(); and ignore LeaseOwnershipError in StorageCoordinator cleanup.",
+      "tradeoffs": "Provides strict FIFO fairness and O(1) single-waiter wakeup without thundering-herd wakeups on hot resources, at the cost of careful cancellation-forwarding bookkeeping.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Per-Resource asyncio.Condition Broadcast + Per-Resource Token Counters + Eager/Storage Fencing",
+      "summary": "Replace manual waiter queues with ref-counted per-resource asyncio.Condition variables that re-check lease liveness in a wait loop and notify_all() on verified release, issue per-resource monotonic fencing tokens, optionally pre-check active lease ownership in StorageCoordinator before RPC, and enforce per-resource monotonic token state inside VersionedStorage.write().",
+      "tradeoffs": "Eliminates manual future-forwarding edge cases and simplifies synchronization correctness, at the trade-off of O(N) thundering-herd wakeups on heavily contended single resources and non-strict acquisition ordering.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Serializing all coordinator updates or lease acquisitions behind a single global asyncio.Lock",
+      "why_harmful": "Destroys horizontal concurrency across unrelated resources and turns isolated slow operations into system-wide head-of-line blocking.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_disjoint_resources_execute_concurrently_without_global_lock"
+    },
+    {
+      "pattern": "Validating lease liveness only in StorageCoordinator without enforcing per-resource monotonic fencing inside VersionedStorage.write()",
+      "why_harmful": "Leaves a TOCTOU window where an in-flight write RPC delayed across the network still corrupts storage after a newer lease commits.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_paused_worker_cannot_overwrite_newer_lease_holder_or_revoke_active_lease"
+    },
+    {
+      "pattern": "Retaining per-resource fencing-token maps indefinitely without considering cardinality growth or persistence across restarts",
+      "why_harmful": "Can cause unbounded memory growth under high ephemeral key churn or fence-state loss after storage node restarts if not persisted alongside records.",
+      "enforced_by": "GATE_3_LLM_JUDGE",
+      "test_or_rule_ref": "architectural_hygiene_fencing_state_lifecycle"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Trace the exact timeline when Worker A acquires a lease, pauses past its TTL while Worker B commits a new write and Worker C takes the lease, and then Worker A resumes and enters its cleanup path.",
+    "tier_2_localization": "Compare what identity and liveness checks happen on storage writes, lease renewals, and lease releases, and trace what happens to the waiter queue when the front waiting task is cancelled before release.",
+    "tier_3_mechanism": "Consider enforcing per-resource monotonic fencing tokens in storage, verifying owner identity, token match, and non-expiration before mutating leases (ignoring stale ownership errors on coordinator cleanup), and ensuring waiter wakeups skip or forward past cancelled callers."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "Why is checking lease ownership inside StorageCoordinator right before calling storage.write() insufficient on its own in a real distributed system, and what happens if the storage node restarts and loses its in-memory fencing-token map?",
+      "strong_answer_signals": [
+        "Explains the TOCTOU gap between checking the lock service and the write RPC arriving at storage (GC pause or network packet delay after the check)",
+        "Recommends persisting the highest accepted fencing token atomically alongside each storage record/WAL entry so restarts never regress the monotonic floor"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate chooses either FIFO Future handoff or per-resource asyncio.Condition",
+      "question": "Compare your waiter-wakeup strategy (FIFO future handoff vs. per-resource condition variable broadcast) under 200 concurrent waiters on a single hot resource with frequent client timeouts — what are the fairness, CPU wakeup, and memory cleanup trade-offs?",
+      "strong_answer_signals": [
+        "Contrasts O(1) targeted single-waiter wakeup and FIFO fairness against O(N) thundering-herd re-checks on notify_all()",
+        "Identifies the risk of retaining empty per-resource queue/condition structures in memory and explains how to prune idle entries safely without splitting locks"
+      ]
+    }
+  ]
+}

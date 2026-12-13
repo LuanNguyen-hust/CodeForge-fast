@@ -1,0 +1,33 @@
+{
+  "slug": "py-event-stream-watermark",
+  "title": "Fix Duplicate Window Emissions, Dropped Aggregates, and Unbounded Memory in Event-Time Stream Pipeline",
+  "language": "python",
+  "difficulty": "HARD",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 40,
+    "symptomPreview": "Under out-of-order traffic and downstream sink hiccups, closed billing windows emit twice with partial totals, lose aggregates on transient failures, and leak memory continuously.",
+    "summary": "An asynchronous event-time stream aggregator groups partitioned events into fixed-size tumbling windows, deduplicates redelivered events, and flushes closed windows to an asynchronous downstream sink. Sequential in-order ingestion passes smoke tests, but production traffic with out-of-order timestamps, concurrent flush triggers, and transient sink outages exhibits duplicate emissions, lost aggregates, and steady memory growth.",
+    "observedSymptoms": [
+      "When delayed out-of-order events arrive after a window has already closed and emitted, downstream consumers later receive a second emission for the same window containing partial totals.",
+      "When overlapping flush triggers execute concurrently while the downstream sink is slow, identical closed window aggregates are delivered to the sink multiple times.",
+      "After a transient downstream sink outage raises SinkUnavailableError during a flush, subsequent retries emit nothing and the affected window aggregates are permanently lost.",
+      "Long-running streams that continuously flush closed windows show monotonically growing deduplication memory even when zero open windows remain."
+    ],
+    "constraints": [
+      "Tumbling windows are half-open intervals [k * window_size_ms, (k + 1) * window_size_ms) for k = event_time_ms // window_size_ms.",
+      "The event-time watermark starts at 0 and must be monotonically non-decreasing, updating as max(current_watermark_ms, event_time_ms - allowed_lateness_ms) so older out-of-order events never move the watermark backwards.",
+      "A window closes when current_watermark_ms >= window_end_ms. Any arriving event belonging to an already-closed window (window_end_ms <= current_watermark_ms) must be dropped (incrementing metrics.dropped_late_events) and must never reopen the window or trigger a second emission; out-of-order events within allowed lateness (window_end_ms > current_watermark_ms) must still be aggregated.",
+      "Duplicate event_ids arriving while their window is open must be ignored (incrementing metrics.deduplicated_events). Once a window is emitted and evicted, both its window state and deduplication tracking state must be evicted so tracked_event_id_count() remains bounded by open windows and drops to 0 when no open windows remain.",
+      "Each closed window must be emitted to sink.emit() exactly once on success even under concurrent flush_closed_windows() calls. If sink.emit() raises SinkUnavailableError, propagate the error and preserve any un-emitted windows so a subsequent flush retries and emits them cleanly without re-emitting already-succeeded windows.",
+      "Preserve existing public entrypoints and constructor signatures across StreamAggregatorPipeline, WindowStore, WatermarkTracker, and AsyncSink.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

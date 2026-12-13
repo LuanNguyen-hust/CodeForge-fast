@@ -1,0 +1,32 @@
+{
+  "slug": "py-token-bucket-refill",
+  "title": "Resolve API Gateway Rate Limiter Burst Overruns and Polling Starvation",
+  "language": "python",
+  "difficulty": "EASY",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 18,
+    "symptomPreview": "Idle tenants unleash massive request spikes that overwhelm downstream services, while steady high-frequency pollers are permanently throttled at zero throughput.",
+    "summary": "The API gateway enforces per-tenant request budgets using a token bucket rate limiter backed by an injected clock. Smoke tests pass for immediate bursts and clean whole-second intervals, but production traffic exhibits two severe anomalies: tenants returning after long idle periods far exceed their configured burst cap, while well-behaved clients retrying on sub-second intervals get permanently starved.",
+    "observedSymptoms": [
+      "Fresh bursts up to capacity and whole-second retry intervals pass baseline smoke tests cleanly.",
+      "After a tenant sits idle for an hour, the gateway admits thousands of back-to-back requests instead of capping the burst at the configured tenant capacity.",
+      "A steady client polling at fixed intervals slightly shorter than the per-token refill period receives continuous rejections and never makes forward progress.",
+      "Multi-unit requests rejected for insufficient budget or subjected to minor backward clock jitter report inaccurate wait times or lose available tenant budget."
+    ],
+    "constraints": [
+      "allow(tenant_id, cost=1) must raise ValueError for cost <= 0. Requests with cost > config.capacity must always return allowed=False without consuming tokens.",
+      "Accumulated tokens for any tenant must never exceed config.capacity, regardless of idle duration.",
+      "Steady polling at intervals shorter than 1 / refill_rate_per_sec must not lose fractional refill progress — once cumulative elapsed time reaches cost / refill_rate_per_sec, the request must succeed.",
+      "Rejected requests (allowed=False) must not deduct tokens and must return a non-negative retry_after_seconds accurately reflecting time until cost tokens are available (or 0.0 when allowed).",
+      "Clock jitter producing zero or negative elapsed time must never subtract tokens or manufacture extra refill credit.",
+      "Do not enlarge config.capacity or config.refill_rate_per_sec, preserve all public class and method signatures, do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

@@ -1,0 +1,287 @@
+diff --git a/src/coordinator.py b/src/coordinator.py
+index f3a2305..82cb14b 100644
+--- a/src/coordinator.py
++++ b/src/coordinator.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import inspect
+ from collections.abc import Awaitable, Callable
+ 
++from src.errors import FencingViolationError, LeaseOwnershipError
+ from src.lease_service import LeaseService
+ from src.metrics import Metrics
+ from src.models import StorageRecord
+@@ -43,10 +44,22 @@ class StorageCoordinator:
+             new_value = (
+                 await transformed if inspect.isawaitable(transformed) else transformed
+             )
++            active = self._lease_service.current_holder(resource_id)
++            if (
++                active is None
++                or active.owner_id != lease.owner_id
++                or active.fencing_token != lease.fencing_token
++            ):
++                raise FencingViolationError(
++                    f"Lease {lease.fencing_token} for {resource_id!r} expired before commit"
++                )
+             return await self._storage.write(
+                 resource_id=resource_id,
+                 value=new_value,
+                 fencing_token=lease.fencing_token,
+             )
+         finally:
+-            await self._lease_service.release(lease)
++            try:
++                await self._lease_service.release(lease)
++            except LeaseOwnershipError:
++                pass
+diff --git a/src/lease_service.py b/src/lease_service.py
+index fd15666..7f2c78a 100644
+--- a/src/lease_service.py
++++ b/src/lease_service.py
+@@ -1,7 +1,8 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-from collections import deque
++from contextlib import asynccontextmanager
++from collections.abc import AsyncIterator
+ 
+ from src.clock import ManualClock
+ from src.errors import LeaseAcquisitionTimeoutError, LeaseOwnershipError
+@@ -24,24 +25,58 @@ class LeaseService:
+         self._metrics = metrics
+         self._default_ttl = float(default_ttl)
+         self._leases: dict[str, Lease] = {}
+-        self._waiters: dict[str, deque[asyncio.Future[None]]] = {}
+-        self._next_token: int = 0
++        self._conditions: dict[str, asyncio.Condition] = {}
++        self._cond_refs: dict[str, int] = {}
++        self._resource_tokens: dict[str, int] = {}
+ 
+     def _is_expired(self, lease: Lease) -> bool:
+         return self._clock.now() >= lease.expires_at
+ 
++    @asynccontextmanager
++    async def _resource_condition(
++        self, resource_id: str
++    ) -> AsyncIterator[asyncio.Condition]:
++        cond = self._conditions.setdefault(resource_id, asyncio.Condition())
++        self._cond_refs[resource_id] = self._cond_refs.get(resource_id, 0) + 1
++        try:
++            async with cond:
++                yield cond
++        finally:
++            remaining_refs = self._cond_refs.get(resource_id, 1) - 1
++            if remaining_refs <= 0:
++                self._cond_refs.pop(resource_id, None)
++                if resource_id not in self._leases:
++                    self._conditions.pop(resource_id, None)
++            else:
++                self._cond_refs[resource_id] = remaining_refs
++
+     def _grant_lease(self, resource_id: str, owner_id: str, ttl: float) -> Lease:
+-        self._next_token += 1
++        next_token = self._resource_tokens.get(resource_id, 0) + 1
++        self._resource_tokens[resource_id] = next_token
+         lease = Lease(
+             resource_id=resource_id,
+             owner_id=owner_id,
+-            fencing_token=self._next_token,
++            fencing_token=next_token,
+             expires_at=self._clock.now() + ttl,
+         )
+         self._leases[resource_id] = lease
+         self._metrics.leases_granted += 1
+         return lease
+ 
++    def _verify_active_lease(self, lease: Lease) -> Lease:
++        current = self._leases.get(lease.resource_id)
++        if (
++            current is None
++            or self._is_expired(current)
++            or current.owner_id != lease.owner_id
++            or current.fencing_token != lease.fencing_token
++        ):
++            raise LeaseOwnershipError(
++                f"Lease {lease.fencing_token} for resource {lease.resource_id!r} "
++                f"is not actively held by {lease.owner_id!r}"
++            )
++        return current
++
+     def current_holder(self, resource_id: str) -> Lease | None:
+         """Return the active, non-expired lease for resource_id, or None."""
+         lease = self._leases.get(resource_id)
+@@ -66,28 +101,27 @@ class LeaseService:
+         loop = asyncio.get_running_loop()
+         deadline = None if timeout is None else loop.time() + timeout
+ 
+-        while True:
+-            existing = self._leases.get(resource_id)
+-            if existing is None or self._is_expired(existing):
+-                return self._grant_lease(resource_id, owner_id, effective_ttl)
+-
+-            if deadline is not None:
+-                remaining = deadline - loop.time()
+-                if remaining <= 0:
++        async with self._resource_condition(resource_id) as cond:
++            while True:
++                existing = self._leases.get(resource_id)
++                if existing is None or self._is_expired(existing):
++                    return self._grant_lease(resource_id, owner_id, effective_ttl)
++
++                if deadline is not None:
++                    remaining = deadline - loop.time()
++                    if remaining <= 0:
++                        raise LeaseAcquisitionTimeoutError(
++                            f"Timed out waiting for lease on resource {resource_id!r}"
++                        )
++                else:
++                    remaining = None
++
++                try:
++                    await asyncio.wait_for(cond.wait(), timeout=remaining)
++                except asyncio.TimeoutError as exc:
+                     raise LeaseAcquisitionTimeoutError(
+                         f"Timed out waiting for lease on resource {resource_id!r}"
+-                    )
+-            else:
+-                remaining = None
+-
+-            waiter: asyncio.Future[None] = loop.create_future()
+-            self._waiters.setdefault(resource_id, deque()).append(waiter)
+-            try:
+-                await asyncio.wait_for(waiter, timeout=remaining)
+-            except asyncio.TimeoutError as exc:
+-                raise LeaseAcquisitionTimeoutError(
+-                    f"Timed out waiting for lease on resource {resource_id!r}"
+-                ) from exc
++                    ) from exc
+ 
+     async def renew(
+         self,
+@@ -99,33 +133,22 @@ class LeaseService:
+         if extension <= 0:
+             raise ValueError("extra_ttl must be positive")
+ 
+-        if lease.resource_id not in self._leases:
+-            raise LeaseOwnershipError(
+-                f"No active lease for resource {lease.resource_id!r}"
++        async with self._resource_condition(lease.resource_id):
++            current = self._verify_active_lease(lease)
++            renewed = Lease(
++                resource_id=current.resource_id,
++                owner_id=current.owner_id,
++                fencing_token=current.fencing_token,
++                expires_at=self._clock.now() + extension,
+             )
+-
+-        renewed = Lease(
+-            resource_id=lease.resource_id,
+-            owner_id=lease.owner_id,
+-            fencing_token=lease.fencing_token,
+-            expires_at=self._clock.now() + extension,
+-        )
+-        self._leases[lease.resource_id] = renewed
+-        self._metrics.renewals_completed += 1
+-        return renewed
++            self._leases[lease.resource_id] = renewed
++            self._metrics.renewals_completed += 1
++            return renewed
+ 
+     async def release(self, lease: Lease) -> None:
+-        """Release an active lease and wake the next waiting caller, if any."""
+-        if lease.resource_id not in self._leases:
+-            raise LeaseOwnershipError(
+-                f"No active lease for resource {lease.resource_id!r}"
+-            )
+-
+-        self._leases.pop(lease.resource_id, None)
+-        self._metrics.releases_completed += 1
+-
+-        queue = self._waiters.get(lease.resource_id)
+-        if queue:
+-            next_waiter = queue.popleft()
+-            if not next_waiter.done():
+-                next_waiter.set_result(None)
++        """Release an active lease and wake waiting callers for that resource."""
++        async with self._resource_condition(lease.resource_id) as cond:
++            self._verify_active_lease(lease)
++            self._leases.pop(lease.resource_id, None)
++            self._metrics.releases_completed += 1
++            cond.notify_all()
+diff --git a/src/storage.py b/src/storage.py
+index 64a80a0..d3cb551 100644
+--- a/src/storage.py
++++ b/src/storage.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import inspect
+ from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
+ 
+ from src.errors import FencingViolationError
+ from src.metrics import Metrics
+@@ -10,6 +11,12 @@ from src.models import StorageRecord
+ WriteHook = Callable[[str, str, int], Awaitable[None] | None]
+ 
+ 
++@dataclass
++class _FencedSlot:
++    record: StorageRecord | None = None
++    min_fencing_token: int = 0
++
++
+ class VersionedStorage:
+     """In-memory versioned key-value store accepting lease-scoped writes."""
+ 
+@@ -20,17 +27,19 @@ class VersionedStorage:
+     ) -> None:
+         self._metrics = metrics
+         self._write_hook = write_hook
+-        self._records: dict[str, StorageRecord] = {}
++        self._slots: dict[str, _FencedSlot] = {}
+ 
+     def seed(self, resource_id: str, value: str, version: int = 1) -> StorageRecord:
+         if version < 1:
+             raise ValueError("version must be >= 1")
+         record = StorageRecord(resource_id=resource_id, value=value, version=version)
+-        self._records[resource_id] = record
++        slot = self._slots.setdefault(resource_id, _FencedSlot())
++        slot.record = record
+         return record
+ 
+     async def read(self, resource_id: str) -> StorageRecord | None:
+-        return self._records.get(resource_id)
++        slot = self._slots.get(resource_id)
++        return None if slot is None else slot.record
+ 
+     async def write(
+         self,
+@@ -53,13 +62,24 @@ class VersionedStorage:
+                 f"Invalid fencing token {fencing_token} for resource {resource_id!r}"
+             )
+ 
+-        existing = self._records.get(resource_id)
+-        next_version = 1 if existing is None else existing.version + 1
++        slot = self._slots.get(resource_id)
++        if slot is not None and fencing_token < slot.min_fencing_token:
++            raise FencingViolationError(
++                f"Rejected stale token {fencing_token} < {slot.min_fencing_token} "
++                f"for resource {resource_id!r}"
++            )
++
++        if slot is None:
++            slot = _FencedSlot()
++            self._slots[resource_id] = slot
++
++        next_version = 1 if slot.record is None else slot.record.version + 1
+         record = StorageRecord(
+             resource_id=resource_id,
+             value=value,
+             version=next_version,
+         )
+-        self._records[resource_id] = record
++        slot.record = record
++        slot.min_fencing_token = fencing_token
+         self._metrics.writes_committed += 1
+         return record

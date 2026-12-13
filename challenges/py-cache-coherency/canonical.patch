@@ -1,0 +1,109 @@
+diff --git a/src/cache.py b/src/cache.py
+index 0159822..5013754 100644
+--- a/src/cache.py
++++ b/src/cache.py
+@@ -2,7 +2,7 @@ from __future__ import annotations
+ 
+ import time
+ from collections import OrderedDict
+-from typing import Callable, Optional
++from typing import Callable, Dict, Optional
+ 
+ from src.config import CacheConfig
+ from src.metrics import MetricsCollector
+@@ -23,6 +23,7 @@ class AsyncLRUCache:
+         self._metrics = metrics
+         self._clock_fn = clock_fn
+         self._entries: OrderedDict[str, CacheEntry] = OrderedDict()
++        self._min_versions: Dict[str, int] = {}
+ 
+     def get(self, key: str) -> Optional[FlagRecord]:
+         entry = self._entries.get(key)
+@@ -31,11 +32,24 @@ class AsyncLRUCache:
+         if entry.expires_at <= self._clock_fn():
+             del self._entries[key]
+             return None
++        min_ver = self._min_versions.get(key, 0)
++        if entry.record.version < min_ver:
++            del self._entries[key]
++            return None
+         self._entries.move_to_end(key)
+         return clone_flag_record(entry.record)
+ 
+     def put(self, key: str, record: FlagRecord) -> bool:
++        min_ver = self._min_versions.get(key, 0)
++        if record.version < min_ver:
++            return False
++
+         now = self._clock_fn()
++        existing = self._entries.get(key)
++        if existing is not None and existing.expires_at > now:
++            if record.version < existing.record.version:
++                return False
++
+         self._entries[key] = CacheEntry(
+             record=clone_flag_record(record),
+             expires_at=now + self._config.ttl_seconds,
+@@ -45,7 +59,15 @@ class AsyncLRUCache:
+             self._entries.popitem(last=False)
+         return True
+ 
+-    def invalidate(self, key: str) -> None:
++    def invalidate(self, key: str, min_version: Optional[int] = None) -> None:
++        if min_version is not None:
++            prev = self._min_versions.get(key, 0)
++            if min_version > prev:
++                self._min_versions[key] = min_version
++            existing = self._entries.get(key)
++            if existing is not None and existing.record.version < self._min_versions[key]:
++                del self._entries[key]
++            return
+         self._entries.pop(key, None)
+ 
+     def size(self) -> int:
+diff --git a/src/service.py b/src/service.py
+index f042053..e8f2c34 100644
+--- a/src/service.py
++++ b/src/service.py
+@@ -36,7 +36,8 @@ class FeatureFlagService:
+         self._invalidator.subscribe(self._on_invalidation)
+ 
+     def _on_invalidation(self, key: str, new_version: int) -> None:
+-        self._cache.invalidate(key)
++        self._cache.invalidate(key, min_version=new_version)
++        self._singleflight.forget(key)
+ 
+     async def get_flag(self, key: str) -> Optional[FlagRecord]:
+         cached = self._cache.get(key)
+diff --git a/src/singleflight.py b/src/singleflight.py
+index 0cf2ec6..be270ee 100644
+--- a/src/singleflight.py
++++ b/src/singleflight.py
+@@ -19,15 +19,22 @@ class SingleFlight(Generic[T]):
+         existing = self._inflight.get(key)
+         if existing is not None:
+             self._metrics.coalesced_reads += 1
+-            return await existing
++            return await asyncio.shield(existing)
+ 
+         task = asyncio.create_task(fn())
+         self._inflight[key] = task
+-        try:
+-            return await task
+-        finally:
+-            if self._inflight.get(key) is task:
++
++        def _cleanup(done: asyncio.Task[T]) -> None:
++            if self._inflight.get(key) is done:
+                 del self._inflight[key]
++            if not done.cancelled():
++                done.exception()
++
++        task.add_done_callback(_cleanup)
++        return await asyncio.shield(task)
++
++    def forget(self, key: str) -> None:
++        self._inflight.pop(key, None)
+ 
+     def active_keys(self) -> int:
+         return len(self._inflight)

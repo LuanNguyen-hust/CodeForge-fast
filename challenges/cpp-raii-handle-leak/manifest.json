@@ -1,0 +1,38 @@
+{
+  "slug": "cpp-raii-handle-leak",
+  "title": "Resolve Storage Segment Writer Handle Pool Exhaustion",
+  "language": "cpp",
+  "difficulty": "EASY",
+  "test_runner": "gtest",
+  "banned_paths": ["hidden_tests/", ".git/", "CMakeLists.txt", "public_tests/test_harness.hpp"],
+  "banned_symbols": ["system", "popen", "fork", "execvp"],
+  "brief": {
+    "estimatedMinutes": 15,
+    "symptomPreview": "Under mixed ingestion traffic containing rejected records or encoder faults, valid segment writes fail with PoolExhaustedError until the process restarts.",
+    "summary": "The C++20 storage segment writer encodes incoming records and persists framed segments using a bounded pool of reusable file-descriptor handles. Isolated happy-path ingestion succeeds across repeated sequential writes, but mixed production traffic containing malformed inputs or transient encoding failures quickly stalls all subsequent valid writes with handle-pool exhaustion.",
+    "observedSymptoms": [
+      "Sequential valid segment writes pass smoke testing and reuse the bounded handle pool cleanly.",
+      "After a short burst of rejected records (empty keys or oversized payloads), subsequent valid writes begin failing with PoolExhaustedError.",
+      "Transient encoder failures leave the writer unable to process healthy records until the service is restarted."
+    ],
+    "constraints": [
+      "Keep HandlePool::capacity() fixed at its configured size (default 4) — do not enlarge the pool capacity to mask leaks.",
+      "Preserve SegmentWriter::write_record(const SegmentRecord&) -> WriteResult semantics: empty key or payload exceeding max_payload_bytes returns accepted == false (handle_used == -1, bytes_written == 0) without incrementing committed_count(); EncodingError from RecordEncoder::encode must propagate to the caller without incrementing committed_count(); valid records return accepted == true and increment committed_count().",
+      "After every write_record() call (accepted, rejected, or throwing), pool.active_handles() must return to 0.",
+      "Preserve public class and method signatures in include/storage/*.hpp, do not modify CMakeLists.txt, public_tests/test_harness.hpp, or hidden_tests/, and avoid banned process/system symbols."
+    ]
+  },
+  "build_commands": [
+    ["cmake", "-S", ".", "-B", "build"],
+    ["cmake", "--build", "build", "-j2"]
+  ],
+  "test_commands": {
+    "public": ["./build/public_tests"],
+    "hidden": ["./build/hidden_tests"]
+  },
+  "resource_limits": {
+    "timeout_ms": 20000,
+    "max_memory_bytes": 536870912,
+    "max_pids": 64
+  }
+}

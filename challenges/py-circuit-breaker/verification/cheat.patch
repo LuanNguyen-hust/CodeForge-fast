@@ -1,0 +1,57 @@
+diff --git a/src/breaker.py b/src/breaker.py
+index d0d0d06..cabfd25 100644
+--- a/src/breaker.py
++++ b/src/breaker.py
+@@ -63,6 +63,8 @@ class CircuitBreaker:
+         if self._state == BreakerState.HALF_OPEN:
+             self._half_open_successes += 1
+             if self._half_open_successes >= self._config.half_open_success_threshold:
++                self._consecutive_failures = 0
++                self._opened_at = None
+                 self._transition_to(BreakerState.CLOSED)
+         elif self._state == BreakerState.CLOSED:
+             self._consecutive_failures = 0
+@@ -72,6 +74,8 @@ class CircuitBreaker:
+         if self._state == BreakerState.HALF_OPEN:
+             self._half_open_failures += 1
+             if self._half_open_failures >= self._config.half_open_max_probes:
++                self._opened_at = self._clock.now()
++                self._half_open_successes = 0
+                 self._transition_to(BreakerState.OPEN)
+             return
+ 
+diff --git a/src/client.py b/src/client.py
+index 06f888c..1656fb3 100644
+--- a/src/client.py
++++ b/src/client.py
+@@ -3,7 +3,12 @@ from __future__ import annotations
+ from typing import Any
+ 
+ from src.breaker import CircuitBreaker
+-from src.errors import CircuitOpenError, ClientBadRequestError
++from src.errors import (
++    CircuitOpenError,
++    ClientBadRequestError,
++    UpstreamServiceError,
++    UpstreamTimeoutError,
++)
+ from src.metrics import Metrics
+ from src.models import RpcTransport
+ 
+@@ -41,11 +46,11 @@ class ResilientRpcClient:
+         self._metrics.upstream_calls += 1
+         try:
+             response = await self._transport.send(endpoint, payload)
+-        except Exception as exc:
+-            if isinstance(exc, ClientBadRequestError):
+-                self._metrics.client_errors += 1
+-            else:
+-                self._metrics.upstream_failures += 1
++        except ClientBadRequestError:
++            self._metrics.client_errors += 1
++            raise
++        except (UpstreamServiceError, UpstreamTimeoutError):
++            self._metrics.upstream_failures += 1
+             self._breaker.record_failure()
+             raise
+ 

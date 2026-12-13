@@ -1,0 +1,30 @@
+{
+  "slug": "py-cache-coherency",
+  "title": "Fix Stale Flag Coherency and Cascading Read Failures in Feature Flag Service",
+  "language": "python",
+  "difficulty": "HARD",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 45,
+    "symptomPreview": "Emergency kill-switch updates stay stale for minutes under traffic spikes, while single client disconnects fail unrelated concurrent readers.",
+    "summary": "The feature flag service layers an in-memory TTL LRU cache, concurrent request coalescing, and write-invalidation notifications over an authoritative versioned backing store. Sequential reads, writes, and cold-start read bursts pass smoke tests, but concurrent read/write interleavings cause stale flag evaluations and cascading cancellation failures across healthy callers.",
+    "observedSymptoms": [
+      "After on-call activates an emergency kill switch during active read traffic, subsequent requests continue receiving the previous flag version for up to the 5-minute TTL.",
+      "Callers arriving immediately after an update call finishes still observe pre-update flag state while an older slow read is finishing.",
+      "When one caller disconnects mid-request during a concurrent read burst on a cold key, unrelated healthy callers waiting on the same key fail instead of receiving the flag.",
+      "Delayed or out-of-order write invalidation notifications from peer replicas allow stale in-flight reads to repopulate outdated versions."
+    ],
+    "constraints": [
+      "Keep both caching (metrics.cache_hits > 0) and concurrent request coalescing (metrics.coalesced_reads > 0) active under burst reads — disabling them fails verification.",
+      "Preserve existing public entrypoints and constructor signatures across FeatureFlagService, AsyncLRUCache, SingleFlight, and InvalidationBus (optional default parameters or internal helper methods are permitted).",
+      "Ensure cancelling any individual caller waiting on a coalesced fetch never aborts sibling callers waiting on the same key.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

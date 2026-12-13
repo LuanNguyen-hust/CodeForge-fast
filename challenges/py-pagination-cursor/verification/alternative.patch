@@ -1,0 +1,77 @@
+diff --git a/src/paginator.py b/src/paginator.py
+index 4a03a5b..8a71b8d 100644
+--- a/src/paginator.py
++++ b/src/paginator.py
+@@ -1,10 +1,45 @@
+ from __future__ import annotations
+ 
+-from src.cursor import decode_cursor, encode_cursor
++import base64
++import binascii
++from bisect import bisect_right
++
++from src.cursor import InvalidCursorError
+ from src.models import PageResult
+ from src.store import EventStore
+ 
+ 
++def _encode_keyset_token(created_at: int, event_id: str) -> str:
++    raw = f"v2:{created_at}:{event_id}".encode("utf-8")
++    return base64.urlsafe_b64encode(raw).decode("ascii")
++
++
++def _decode_keyset_token(token: str) -> tuple[int, str]:
++    if not isinstance(token, str) or not token:
++        raise InvalidCursorError("Cursor must be a non-empty string")
++    try:
++        raw = base64.urlsafe_b64decode(token.encode("ascii"))
++        if base64.urlsafe_b64encode(raw).decode("ascii") != token:
++            raise InvalidCursorError("Cursor contains invalid base64 characters")
++        text = raw.decode("utf-8")
++    except (ValueError, UnicodeError, binascii.Error) as exc:
++        raise InvalidCursorError("Malformed pagination cursor") from exc
++
++    parts = text.split(":", 2)
++    if len(parts) != 3 or parts[0] != "v2" or not parts[2]:
++        raise InvalidCursorError("Cursor payload has invalid format")
++
++    try:
++        ts = int(parts[1])
++    except ValueError as exc:
++        raise InvalidCursorError("Cursor timestamp must be an integer") from exc
++
++    if str(ts) != parts[1]:
++        raise InvalidCursorError("Cursor timestamp must be canonical integer text")
++
++    return (ts, parts[2])
++
++
+ class AuditFeedService:
+     """Cursor-paginated audit feed backed by an EventStore."""
+ 
+@@ -16,11 +51,20 @@ class AuditFeedService:
+         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+             raise ValueError("limit must be a positive integer")
+ 
+-        after_ts = decode_cursor(cursor) if cursor is not None else None
+-        fetched = self._store.fetch_after(after_ts=after_ts, limit=limit + 1)
++        ordered = self._store.sorted_events()
++        if cursor is None:
++            start = 0
++        else:
++            after_key = _decode_keyset_token(cursor)
++            keys = [(event.created_at, event.event_id) for event in ordered]
++            start = bisect_right(keys, after_key)
+ 
+-        has_more = len(fetched) > limit
+-        items = fetched[:limit]
+-        next_cursor = encode_cursor(items[-1].created_at) if has_more else None
++        items = ordered[start : start + limit]
++        has_more = (start + limit) < len(ordered)
++        next_cursor = (
++            _encode_keyset_token(items[-1].created_at, items[-1].event_id)
++            if has_more
++            else None
++        )
+ 
+         return PageResult(items=items, next_cursor=next_cursor, has_more=has_more)

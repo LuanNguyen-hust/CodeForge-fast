@@ -1,0 +1,104 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 1,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 2,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 6,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 6,
+    "target_minutes": 18
+  },
+  "competencies": [
+    "circular_buffer_state_invariants",
+    "boundary_and_wraparound_reasoning",
+    "backpressure_contract_preservation"
+  ],
+  "key_files": ["include/telemetry/ring_buffer.hpp", "src/ring_buffer.cpp"],
+  "causal_chain": [
+    "Observed symptom: filling the telemetry buffer to exact capacity causes pending counts to collapse to zero, drains to return empty batches, and backpressure drops to stop incrementing.",
+    "State aliasing defect: RingBuffer represents both empty and full states as head_ == tail_ over a buffer of exact length capacity_, so pushing the capacity_-th element wraps tail_ onto head_, causing size() to compute 0, empty() to return true, and full() to return false.",
+    "Downstream impact: MetricsCollector::record never observes backpressure rejection (overwriting unread slots on further writes), while MetricsCollector::drain sees pending() == 0 and loses the queued batch."
+  ],
+  "root_cause": "RingBuffer tracks only wrapped head_ and tail_ indices over a storage vector of exact length capacity_ without disambiguating full from empty. Pushing the capacity_-th item wraps tail_ to equal head_, causing empty() to become true, size() to collapse to zero, full() to remain false, and queued samples to vanish or be overwritten.",
+  "invariants": [
+    {
+      "id": "INV-EXACT-CAPACITY",
+      "description": "RingBuffer must hold up to and including exact capacity() elements, report full() == true and empty() == false at capacity, and reject overflow pushes without overwriting unread elements or changing capacity().",
+      "verified_by_tests": ["ExactCapacityFillAndOverflowRejection"]
+    },
+    {
+      "id": "INV-WRAPAROUND-FIFO",
+      "description": "Repeated push, partial drain, overflow rejection, and refill cycles across wraparound boundaries must preserve exact element count and strict FIFO ordering.",
+      "verified_by_tests": ["RepeatedWraparoundPreservesStrictFifoOrder"]
+    },
+    {
+      "id": "INV-SINGLE-SLOT-AND-CLEAR",
+      "description": "Single-slot (capacity == 1) ring buffers and mid-wraparound clear() resets must maintain valid empty/full transitions and clean subsequent fill cycles.",
+      "verified_by_tests": ["SingleSlotCapacityBoundaryAndClearReset"]
+    },
+    {
+      "id": "INV-COLLECTOR-BACKPRESSURE",
+      "description": "MetricsCollector must enforce fixed buffer capacity, reject overflow writes while incrementing dropped_count(), and drain retained samples in strict FIFO order.",
+      "verified_by_tests": ["CollectorBackpressureEnforcesFixedCapacity"]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Explicit Element Count Tracking",
+      "summary": "Track an explicit std::size_t count_ member alongside wrapped head_ and tail_ indices in RingBuffer, deriving size() from count_, empty() from count_ == 0, and full() from count_ == capacity_, updating count_ across try_push, try_pop, and clear.",
+      "tradeoffs": "O(1) operations with zero extra buffer slot overhead and exact support for arbitrary capacities; adds one std::size_t field that must remain synchronized with every push, pop, and reset.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Monotonic Free-Running Sequence Cursors",
+      "summary": "Replace wrapped head_/tail_ indices with monotonic std::uint64_t read_seq_ and write_seq_ counters, indexing storage via seq % capacity_ and computing size() as write_seq_ - read_seq_.",
+      "tradeoffs": "Eliminates separate occupancy count state and generalizes naturally to lock-free SPSC queues; uses modulo indexing on access (fastest with power-of-two bitmasking) and must consider 64-bit wraparound for non-power-of-two capacities over extreme lifetimes.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Replacing fixed RingBuffer storage with an unbounded std::deque or dynamically resizing storage past capacity()",
+      "why_harmful": "Bypasses bounded-memory backpressure under traffic spikes, causing unbounded heap growth and breaking dropped_count() observability.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "CollectorBackpressureEnforcesFixedCapacity"
+    },
+    {
+      "pattern": "Checking full() via (tail_ + 1) % capacity_ == head_ without allocating an extra sentinel slot",
+      "why_harmful": "Silently sacrifices one usable slot (holding only capacity() - 1 items) and completely breaks capacity == 1 buffers.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "ExactCapacityFillAndOverflowRejection"
+    },
+    {
+      "pattern": "Overwriting the oldest unread element when full instead of returning false from try_push",
+      "why_harmful": "Violates the explicit drop-newest backpressure contract, silently discards unread telemetry, and leaves dropped_count() inaccurate.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "RepeatedWraparoundPreservesStrictFifoOrder"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Trace the buffer occupancy state step-by-step when pushing the Nth sample into a buffer constructed with capacity N.",
+    "tier_2_localization": "Compare how RingBuffer represents an empty buffer versus a completely full buffer after the write index wraps back to the read index.",
+    "tier_3_mechanism": "Two indices wrapped modulo N only distinguish N relative positions for N+1 occupancy states (0 through N); disambiguate full from empty via an explicit item count, monotonic free-running sequence cursors, a full flag, or an extra sentinel slot."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this RingBuffer later needs to operate lock-free between one dedicated producer thread and one dedicated consumer thread (SPSC), how do explicit count_ tracking and monotonic read_seq_/write_seq_ cursors compare?",
+      "strong_answer_signals": [
+        "Identifies that a shared count_ field creates a write-write race requiring atomic read-modify-write (fetch_add/fetch_sub) and cache-line bouncing",
+        "Explains that separate read_seq_ (consumer-owned) and write_seq_ (producer-owned) cursors allow acquire/release atomic loads and stores without RMW contention"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "When a telemetry agent faces sustained downstream outages, what are the operational trade-offs between rejecting new samples (drop-newest backpressure) versus overwriting oldest samples in a fixed ring buffer?",
+      "strong_answer_signals": [
+        "Contrasts preserving earliest forensic root-cause events (drop-newest) against prioritizing freshest live system state (drop-oldest)",
+        "Notes that drop-oldest complicates concurrent consumer reads because the producer must also advance the read cursor safely"
+      ]
+    }
+  ]
+}

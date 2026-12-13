@@ -1,0 +1,37 @@
+{
+  "slug": "cpp-ledger-engine",
+  "title": "Resolve Deadlocks, Balance Drift, and Partial Commits in Sharded Ledger",
+  "language": "cpp",
+  "difficulty": "STAFF",
+  "test_runner": "gtest",
+  "banned_paths": ["hidden_tests/", ".git/", "CMakeLists.txt", "public_tests/test_harness.hpp"],
+  "banned_symbols": ["system", "popen", "fork", "execvp"],
+  "brief": {
+    "estimatedMinutes": 55,
+    "symptomPreview": "Cross-account settlement traffic stalls under contention, global balance audits report non-conserved totals, and failed operations leave accounts out of balance.",
+    "summary": "The sharded C++20 ledger engine partitions accounts across multiple shards protected by per-shard shared/exclusive locks, coordinating point-to-point transfers, multi-leg rebalancing batches, and global balance snapshots. Single-threaded workflows pass smoke tests, but concurrent settlement load triggers indefinite stalls, inconsistent balance audits, and partial balance corruption on failed transfers and batches.",
+    "observedSymptoms": [
+      "Under concurrent bidirectional settlement traffic and multi-leg rebalancing, worker threads stop making progress and stall indefinitely.",
+      "Periodic global balance audits run alongside active transfers intermittently report total balances that do not match the conserved sum of issued funds.",
+      "Failed cross-shard transfers to nonexistent recipients and mid-batch insufficient-funds errors leave sender balances reduced even though the operation returned an error."
+    ],
+    "constraints": [
+      "Preserve per-shard std::shared_mutex locking in LedgerShard so operations on disjoint shards proceed concurrently (do not serialize all operations behind a single global mutex).",
+      "Maintain public class interfaces in include/ledger/*.hpp and keep transfers, multi-leg batches, and global snapshots deadlock-free, atomic, and balance-conserving under arbitrary concurrency.",
+      "Do not modify CMakeLists.txt, public_tests/test_harness.hpp, or hidden_tests/, and avoid banned process/system symbols."
+    ]
+  },
+  "build_commands": [
+    ["cmake", "-S", ".", "-B", "build"],
+    ["cmake", "--build", "build", "-j2"]
+  ],
+  "test_commands": {
+    "public": ["./build/public_tests"],
+    "hidden": ["./build/hidden_tests"]
+  },
+  "resource_limits": {
+    "timeout_ms": 25000,
+    "max_memory_bytes": 536870912,
+    "max_pids": 96
+  }
+}

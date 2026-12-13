@@ -1,0 +1,107 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 3,
+    "d2_state_complexity": 4,
+    "d3_constraint_tension": 4,
+    "d4_solution_openness": 3,
+    "total_difficulty_score": 14,
+    "derived_tier": "STAFF",
+    "expert_baseline_minutes": 18,
+    "target_minutes": 55
+  },
+  "competencies": [
+    "multi_shard_concurrency_and_deadlock_freedom",
+    "atomic_cross_partition_transactions",
+    "snapshot_isolation_and_systems_protocol_design"
+  ],
+  "key_files": ["src/engine.cpp", "src/rebalancer.cpp", "src/snapshot.cpp", "include/ledger/shard.hpp"],
+  "causal_chain": [
+    "Observed symptoms: bidirectional settlement traffic stalls indefinitely, concurrent audits observe non-conserved totals, and failed transfers/batches leave partial debits.",
+    "Locking protocol inversion: LedgerEngine::transfer and BatchRebalancer::execute_batch acquire shard locks in caller-supplied from->to order without global ordering or deadlock-avoidance, causing AB-BA and N-way cyclic deadlocks.",
+    "Snapshot isolation and atomicity gap: SnapshotCoordinator locks one shard at a time (causing torn cross-shard totals), while LedgerEngine::transfer and BatchRebalancer mutate source balances before validating all participating accounts and cumulative leg debits."
+  ],
+  "root_cause": "Three coupled concurrency and consistency defects span LedgerEngine, BatchRebalancer, and SnapshotCoordinator: unsynchronized lock acquisition order across shards causes deadlocks, sequential per-shard snapshot locking causes torn global balance reads, and premature mutations before full cross-shard validation leave partial debits on failure.",
+  "invariants": [
+    {
+      "id": "INV-TRANSFER-ATOMICITY",
+      "description": "Cross-shard transfers targeting missing destination accounts must return ACCOUNT_NOT_FOUND without debiting sender funds.",
+      "verified_by_tests": ["MissingDestinationDoesNotDestroySenderFunds"]
+    },
+    {
+      "id": "INV-BATCH-ATOMICITY",
+      "description": "Multi-leg rebalancing batches failing on any later leg or cumulative overdraft must roll back completely with zero partial mutations.",
+      "verified_by_tests": ["BatchRebalancerRollsBackAtomicallyOnMidBatchFailure"]
+    },
+    {
+      "id": "INV-SNAPSHOT-CONSERVATION",
+      "description": "Global balance snapshots captured concurrently with cross-shard transfers must always observe exact conservation of money.",
+      "verified_by_tests": ["ConcurrentGlobalSnapshotsNeverObserveTornCrossShardBalances"]
+    },
+    {
+      "id": "INV-DEADLOCK-AND-SHARD-PARALLELISM",
+      "description": "Concurrent bidirectional transfers, cyclic multi-shard batches, and global snapshots must complete deadlock-free while preserving independent parallelism across disjoint shards.",
+      "verified_by_tests": [
+        "BidirectionalCrossShardTransfersAndBatchesCompleteWithoutDeadlock",
+        "DisjointShardTransfersProceedConcurrentlyWithoutGlobalMutex"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Unified Canonical Ascending ShardId Lock Ordering + Pre-Validation Staging",
+      "summary": "Acquire all participating shard unique_locks (and snapshot shared_locks) in strictly ascending ShardId order (0..N-1), deduplicating batch shard IDs, and simulate/validate all accounts and cumulative net balances before applying any mutations.",
+      "tradeoffs": "Zero retry/livelock overhead and simple global deadlock-freedom proof across all three subsystems; requires every future cross-shard operation to obey the same global order.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Deadlock-Avoiding Lock Acquisition (std::scoped_lock + Try-Lock Backoff) + Ascending Shared Snapshots",
+      "summary": "Use std::scoped_lock for two-shard transfers, try-lock with release-and-backoff across unique participating shards for multi-leg batches, ascending shared_locks for snapshots, and full pre-validation (or explicit undo log rollback) before committing.",
+      "tradeoffs": "Eliminates manual sort order dependency in point-to-point/batch writers while remaining deadlock-free against ascending snapshot readers; can incur retry contention under extreme hot-shard bursts.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Collapsing per-shard std::shared_mutex locks into a single global mutex in LedgerEngine",
+      "why_harmful": "Destroys horizontal shard concurrency so independent transfers on disjoint shards serialize behind a single lock.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "DisjointShardTransfersProceedConcurrentlyWithoutGlobalMutex"
+    },
+    {
+      "pattern": "Holding all shared_locks in SnapshotCoordinator without fixing lock ordering or deadlock avoidance in LedgerEngine and BatchRebalancer",
+      "why_harmful": "Introduces snapshot-versus-transfer cyclic deadlocks under mixed read/write load.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "BidirectionalCrossShardTransfersAndBatchesCompleteWithoutDeadlock"
+    },
+    {
+      "pattern": "Validating batch legs against static initial balances without accumulating net debits across legs",
+      "why_harmful": "Allows cumulative overdrafts when multiple legs debit the same source account in one batch.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "BatchRebalancerRollsBackAtomicallyOnMidBatchFailure"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Analyze the three failures together: why can two cross-shard transfers freeze, why does a global sum miss funds mid-transfer, and why does a failed transfer/batch leave partial debits?",
+    "tier_2_localization": "Trace lock acquisition order across LedgerEngine::transfer, BatchRebalancer::execute_batch, and SnapshotCoordinator::capture_global_snapshot, and inspect when account mutations happen relative to validation.",
+    "tier_3_mechanism": "A global total lock order (or deadlock-avoidance protocol) across all shards prevents cyclic wait graphs; holding shared locks across all shards simultaneously ensures consistent snapshots; validating all participating accounts and cumulative balances before mutating guarantees atomicity."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If global balance snapshots run every 100ms across 64 shards under heavy write traffic, acquiring shared_locks across all 64 shards creates a write-throughput bottleneck and potential reader/writer starvation. How would you evolve this architecture for production scale?",
+      "strong_answer_signals": [
+        "Identifies all-shard shared-lock barrier latency and writer starvation under frequent global snapshots",
+        "Proposes MVCC / epoch-versioned balances, logical sequence watermarking (Lamport/snapshot timestamp), or append-only WAL projection for lock-free consistent snapshots"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate chose canonical lock ordering vs try-lock backoff",
+      "question": "Compare canonical ascending shard lock ordering against std::lock / try-lock backoff when multi-leg batches touch 10+ hot shards concurrently.",
+      "strong_answer_signals": [
+        "Notes that canonical ordering guarantees deadlock freedom with bounded lock acquisitions and no livelock retries",
+        "Explains that try-lock backoff can thrash/livelock under hot-shard contention unless paired with randomized/exponential backoff"
+      ]
+    }
+  ]
+}

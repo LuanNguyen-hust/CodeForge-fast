@@ -1,0 +1,112 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 2,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 9,
+    "derived_tier": "MEDIUM",
+    "expert_baseline_minutes": 10,
+    "target_minutes": 30
+  },
+  "competencies": [
+    "distributed_lease_fencing_and_ownership",
+    "job_lifecycle_state_machine_design",
+    "timeout_and_dead_letter_routing_invariants"
+  ],
+  "key_files": ["src/queue.py", "src/store.py", "src/models.py"],
+  "causal_chain": [
+    "Observed symptoms: delayed workers corrupt reclaimed jobs via stale ack/nack/extend calls, expired leases still complete before reclaim, and poison jobs retry past max_attempts instead of dead-lettering.",
+    "Lease fencing defect: JobQueue issues a lease_token on JobLease but never persists or validates the active token or clock deadline in ack, nack, or extend_lease, checking only IN_FLIGHT status (and skipping validation entirely in extend_lease).",
+    "Retry and DLQ lifecycle defect: InMemoryJobStore.next_claimable re-leases expired IN_FLIGHT jobs indefinitely without reconciling max_attempts, and JobQueue.nack unconditionally returns failed jobs to QUEUED instead of transitioning exhausted attempts to DEAD_LETTERED."
+  ],
+  "root_cause": "JobQueue and InMemoryJobStore lack active lease-token and expiry fencing across lease mutations and fail to enforce max_attempts into terminal DEAD_LETTERED transitions across both nack() and visibility-timeout expirations.",
+  "invariants": [
+    {
+      "id": "INV-LEASE-FENCING",
+      "description": "Stale or forged lease tokens must be rejected with StaleLeaseError across ack, nack, and extend_lease without mutating an actively reclaimed or completed job.",
+      "verified_by_tests": [
+        "test_stale_worker_ack_nack_and_extend_cannot_corrupt_reclaimed_lease"
+      ]
+    },
+    {
+      "id": "INV-EXPIRY-BOUNDARY",
+      "description": "An expired lease (clock.now() >= expires_at) must reject ack, nack, and extend_lease with StaleLeaseError even before another worker reclaims the job.",
+      "verified_by_tests": [
+        "test_expired_own_lease_rejected_even_before_reclaim"
+      ]
+    },
+    {
+      "id": "INV-MAX-ATTEMPTS-DLQ",
+      "description": "A job with max_attempts = N must be leased at most N times across both nack() calls and visibility-timeout expirations, transitioning to DEAD_LETTERED upon exhaustion.",
+      "verified_by_tests": [
+        "test_max_attempts_enforced_across_nacks_and_timeout_expirations"
+      ]
+    },
+    {
+      "id": "INV-EXTENSION-VALIDITY",
+      "description": "extend_lease must reject non-positive extra_seconds with InvalidLeaseExtensionError without mutating state, while valid extensions advance expires_at by extra_seconds and preserve visibility_timeout enforcement.",
+      "verified_by_tests": [
+        "test_valid_lease_extension_prevents_reclaim_and_invalid_extension_rejected"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Store-Persisted Lease Fencing and Atomic Expiry Reconciliation",
+      "summary": "Persist active_lease_token and lease_expires_at on JobRecord inside InMemoryJobStore, validate IN_FLIGHT status, matching token, and clock.now() < lease_expires_at before mutations, and reconcile expired IN_FLIGHT records into QUEUED or DEAD_LETTERED before claiming or listing dead letters.",
+      "tradeoffs": "Co-locates durable job and lease state in the store so fencing survives queue restarts against a shared database, at the cost of coupling JobRecord schema to lease metadata and scanning records on expiry sweeps.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Queue-Owned Active Lease Index (Untouched Store Schema)",
+      "summary": "Maintain a separate active_leases index inside JobQueue keyed by job_id to enforce token and deadline fencing and reap only active expired leases into QUEUED or DEAD_LETTERED without modifying JobRecord or InMemoryJobStore.",
+      "tradeoffs": "Reaps expired leases in O(in-flight) time with zero persistence schema changes, at the cost of volatile in-memory lease tracking that requires reconstruction if a queue instance restarts.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Inflating or disabling visibility_timeout so leases never expire and workers never collide",
+      "why_harmful": "Destroys crash-recovery liveness in production by stranding jobs indefinitely whenever a worker dies mid-flight.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_stale_worker_ack_nack_and_extend_cannot_corrupt_reclaimed_lease"
+    },
+    {
+      "pattern": "Validating lease_token only in ack() while omitting token or expiry checks in nack() and extend_lease()",
+      "why_harmful": "Allows delayed or expired workers to spuriously nack or push out deadlines on another worker's active attempt.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_expired_own_lease_rejected_even_before_reclaim"
+    },
+    {
+      "pattern": "Enforcing max_attempts only in nack() while allowing visibility-timeout expirations to re-lease jobs indefinitely",
+      "why_harmful": "Lets crash-looping poison jobs consume worker capacity forever instead of isolating them in the dead-letter queue.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_max_attempts_enforced_across_nacks_and_timeout_expirations"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Walk through what happens when Worker A stalls past visibility_timeout, Worker B reclaims the job, and Worker A later sends ack, nack, or extend_lease.",
+    "tier_2_localization": "Inspect how lease ownership, deadline expiration, and attempt counts interact across JobQueue and InMemoryJobStore during reclaim, nack, and extend_lease.",
+    "tier_3_mechanism": "Validate IN_FLIGHT status, active lease_token match, and clock.now() < expires_at on every lease mutation, and route jobs with attempt >= max_attempts to DEAD_LETTERED on both nack and timeout expiry."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this queue scales to millions of historical completed jobs in PostgreSQL or Redis, how do the trade-offs differ between storing lease metadata on each job record versus maintaining a dedicated active-lease index or expiry sorted set?",
+      "strong_answer_signals": [
+        "Contrasts restart durability of persisted lease columns against O(in-flight) expiry scanning and lower write amplification of a dedicated active-lease index",
+        "Identifies the risk of full-table expiry scans over historical COMPLETED/DEAD_LETTERED rows and proposes partial indexes or a min-heap/sorted-set timer queue"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "Even when the queue rejects Worker A's stale ack with StaleLeaseError, what can still happen if Worker A stalled past visibility_timeout while executing side effects against an external API or database?",
+      "strong_answer_signals": [
+        "Recognizes that queue-side lease fencing protects queue state but cannot retroactively stop Worker A from performing duplicate external side effects",
+        "Proposes passing the fencing token or idempotency key downstream so external storage or APIs reject stale writers end-to-end"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 3,
+    "d2_state_complexity": 3,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 3,
+    "total_difficulty_score": 12,
+    "derived_tier": "HARD",
+    "expert_baseline_minutes": 15,
+    "target_minutes": 45
+  },
+  "competencies": [
+    "async_concurrency_and_interleaving_analysis",
+    "cache_coherency_and_linearizability",
+    "cancellation_isolation_and_sla_preservation"
+  ],
+  "key_files": ["src/service.py", "src/cache.py", "src/singleflight.py", "src/invalidator.py"],
+  "causal_chain": [
+    "Observed symptoms: emergency kill-switch writes stay stale for full TTL under concurrent reads, post-write readers observe pre-write values, and single-caller cancellation aborts sibling readers.",
+    "Cache coherency hazard: a slow read-miss snapshots an older version before a concurrent write invalidates the empty cache, then repopulates the cache with stale data.",
+    "Coalescing and cancellation hazard: active in-flight requests are neither invalidated/generation-scoped on writes nor isolated per waiter when one caller cancels."
+  ],
+  "root_cause": "Read-miss cache population lacks monotonic version or generation-lease fencing against concurrent and out-of-order invalidations, in-flight request coalescing remains attached to pre-write fetches after invalidation, and awaiting a shared asyncio.Task directly propagates single-waiter cancellation to all siblings.",
+  "invariants": [
+    {
+      "id": "INV-NO-STALE-POISON",
+      "description": "A read-miss that started before a concurrent write completed must never leave a stale older flag version cached.",
+      "verified_by_tests": ["test_stale_read_miss_does_not_poison_cache_after_concurrent_write"]
+    },
+    {
+      "id": "INV-POST-WRITE-LINEARIZABILITY",
+      "description": "Reads initiated after update_flag() completes must observe at least the newly committed version even while an older read is still in flight.",
+      "verified_by_tests": ["test_post_write_reader_does_not_coalesce_into_pre_write_flight"]
+    },
+    {
+      "id": "INV-CANCELLATION-ISOLATION",
+      "description": "Cancelling one caller attached to a coalesced read must not abort sibling callers waiting on the same key while keeping single backing-store fetch coalescing intact.",
+      "verified_by_tests": ["test_cancelling_one_coalesced_waiter_does_not_abort_sibling_readers"]
+    },
+    {
+      "id": "INV-MONOTONIC-AND-SLA",
+      "description": "Out-of-order invalidations and concurrent read/write load must preserve monotonic freshness while keeping cache hits and request coalescing active.",
+      "verified_by_tests": ["test_out_of_order_invalidations_and_stress_preserve_monotonic_coherency"]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Cache-Layer Monotonic Version Fencing + Detached Flight + Shielded Waiters",
+      "summary": "Extend AsyncLRUCache.invalidate with an optional monotonic min_version floor rejecting older put() calls, detach active SingleFlight keys on invalidation, and shield shared SingleFlight tasks per waiter with done-callback exception consumption.",
+      "tradeoffs": "Direct and concise per-layer responsibility; requires considering tombstone/floor memory bounding under high key churn.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Service-Layer Memcached Lease/Generation CAS + Generation-Scoped Coalescing + Per-Waiter Futures",
+      "summary": "Track monotonic per-key generation and highest-seen version inside FeatureFlagService, scope SingleFlight keys by (key, generation) so post-write reads start fresh automatically, reject cache.put() if generation advanced mid-fetch, and fan out SingleFlight results to independent per-waiter Futures.",
+      "tradeoffs": "Keeps AsyncLRUCache simple and avoids unbounded version tombstones when combined with lease cleanup; centralizes coherency logic in FeatureFlagService.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Disabling caching or SingleFlight coalescing to hide concurrency races",
+      "why_harmful": "Exposes the backing store to thundering-herd load spikes during production traffic bursts.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_out_of_order_invalidations_and_stress_preserve_monotonic_coherency"
+    },
+    {
+      "pattern": "Overwriting the minimum valid version floor downwards when out-of-order invalidations arrive",
+      "why_harmful": "Allows delayed peer invalidations to roll back freshness guarantees and poison the cache with stale versions.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_out_of_order_invalidations_and_stress_preserve_monotonic_coherency"
+    },
+    {
+      "pattern": "Leaving unbounded version tombstones forever without eviction strategy awareness",
+      "why_harmful": "Causes steady memory growth under workloads with millions of ephemeral keys.",
+      "enforced_by": "GATE_3_LLM_JUDGE",
+      "test_or_rule_ref": "architectural_hygiene_memory_bounds"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Draw a timeline with two concurrent tasks: a read-miss that pauses while querying storage, and a write that completes and publishes an invalidation before the read resumes.",
+    "tier_2_localization": "Examine how write invalidations interact with both the cache population step and any currently active coalesced fetch, then check what asyncio does when one waiter cancels a shared task.",
+    "tier_3_mechanism": "Consider monotonic version fencing or per-key generation/lease tokens to prevent stale fetches from populating the cache, separating post-write flights from pre-write flights, and isolating waiter cancellation via shielding or per-waiter futures."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this service handles 50 million unique short-lived feature/config keys per week, how does your staleness-fencing or generation metadata behave in memory, and how would you bound it safely?",
+      "strong_answer_signals": [
+        "Identifies unbounded dictionary growth if per-key version floors or generations are never evicted",
+        "Proposes TTL-expiring tombstones (bounded by max in-flight read timeout), LRU-capped fence tables, or active-lease tracking"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate used asyncio.shield or per-waiter futures in SingleFlight",
+      "question": "What happens in your SingleFlight implementation if ALL callers waiting on a slow fetch cancel simultaneously — should the upstream backing-store call keep running or be cancelled, and what is the trade-off?",
+      "strong_answer_signals": [
+        "Distinguishes keeping the background fetch alive to warm the cache versus reference-counting waiters to cancel upstream work when zero callers remain",
+        "Explains blast-radius risk of orphaned background tasks accumulating under prolonged upstream slowdowns"
+      ]
+    }
+  ]
+}

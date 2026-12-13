@@ -1,0 +1,97 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 2,
+    "d4_solution_openness": 1,
+    "total_difficulty_score": 6,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 6,
+    "target_minutes": 18
+  },
+  "competencies": [
+    "value_isolation_and_immutability",
+    "recursive_configuration_merging"
+  ],
+  "key_files": ["src/resolver.py", "src/registry.py", "src/defaults.py"],
+  "causal_chain": [
+    "Observed symptom: enterprise rate-limit overrides and custom allowed origins bleed into unrelated free-tier tenants and subsequent lookups.",
+    "Cross-module sharing: PolicyResolver.resolve shallow-copies base_policy and mutates nested dicts/lists in place, while TenantOverrideRegistry stores caller-supplied override dicts by reference.",
+    "Constraint tension: replacing in-place mutation with a shallow top-level dict merge prevents direct base_policy mutation on top-level keys but destroys unspecified sibling defaults inside nested policy sections and leaves nested lists aliased."
+  ],
+  "root_cause": "PolicyResolver.resolve and add_allowed_origin shallow-copy base_policy and mutate nested dictionaries and lists in place without recursive deep merging, while TenantOverrideRegistry retains direct references to caller-provided override dictionaries.",
+  "invariants": [
+    {
+      "id": "INV-TENANT-ISOLATION",
+      "description": "Resolving nested tenant overrides or appending per-tenant allowed origins must never mutate DEFAULT_POLICY or bleed settings into other tenants or independent resolvers.",
+      "verified_by_tests": [
+        "test_nested_tenant_overrides_do_not_bleed_into_other_tenants_or_defaults",
+        "test_empty_overrides_and_duplicate_origins_boundaries"
+      ]
+    },
+    {
+      "id": "INV-DEEP-MERGE-PRECEDENCE",
+      "description": "Partial nested dictionary overrides must recursively preserve unspecified sibling defaults at every nesting depth while respecting base < tenant < runtime precedence and list replacement semantics.",
+      "verified_by_tests": [
+        "test_partial_nested_override_preserves_sibling_defaults"
+      ]
+    },
+    {
+      "id": "INV-CALLER-MUTATION-ISOLATION",
+      "description": "Mutating returned policy containers or mutating override containers after calling set_override or resolve must have zero effect on DEFAULT_POLICY, stored registry state, or any tenant's resolved policy.",
+      "verified_by_tests": [
+        "test_caller_mutation_of_returned_or_input_policy_is_isolated"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Recursive Deep Merge with copy.deepcopy Isolation",
+      "summary": "Deep-copy base policy and override values via copy.deepcopy, recursively deep-merge nested dictionaries in PolicyResolver, and defensively deep-copy overrides inside TenantOverrideRegistry.",
+      "tradeoffs": "Concise standard-library solution that handles arbitrary nested Python containers cleanly, at a slight CPU allocation cost on high-frequency resolves.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Pure Functional Recursive Container Cloning and Comprehension Merge",
+      "summary": "Build detached policy trees functionally using recursive container cloning helpers and dictionary comprehensions without copy.deepcopy, isolating inputs on set_override and outputs on resolve and add_allowed_origin.",
+      "tradeoffs": "Avoids copy.deepcopy memo overhead and makes data flow explicitly immutable, while requiring explicit handling of supported container types.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Replacing nested merging with a shallow top-level spread such as {**base, **override}",
+      "why_harmful": "Overwrites entire nested policy sections and silently drops unspecified sibling defaults like max_payload_kb and burst settings.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_partial_nested_override_preserves_sibling_defaults"
+    },
+    {
+      "pattern": "Cloning dictionaries without copying nested lists or isolating caller-provided override dicts in set_override",
+      "why_harmful": "Leaves list references and registered overrides aliased so caller mutations silently corrupt shared defaults or stored tenant configuration.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_caller_mutation_of_returned_or_input_policy_is_isolated"
+    },
+    {
+      "pattern": "Invoking banned shell or dynamic eval calls to tamper with execution",
+      "why_harmful": "Breaks sandbox security contract.",
+      "enforced_by": "GATE_2_AST",
+      "test_or_rule_ref": "os.system"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Compare the policy object returned for an enterprise tenant against a subsequent lookup for a free-tier tenant, and check whether shared baseline data changed.",
+    "tier_2_localization": "Trace what happens to nested dictionaries and lists as they move from defaults and the override registry through policy resolution and origin updates.",
+    "tier_3_mechanism": "A shallow copy only duplicates top-level dictionary slots; nested dicts and lists remain shared unless you recursively merge nested dicts and copy container values on ingress and egress."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this policy resolver sits on the hot path of an API gateway serving 50,000 requests per second across 10,000 tenants, what performance trade-offs does deep-copying on every resolve() introduce and how would you optimize it without reintroducing cross-tenant mutation?",
+      "strong_answer_signals": [
+        "Recognizes per-request deep-copy allocation and CPU overhead at high RPS",
+        "Proposes caching immutable/frozen resolved views (e.g., MappingProxyType/tuples or versioned immutable snapshots) invalidated on tenant override updates"
+      ]
+    }
+  ]
+}

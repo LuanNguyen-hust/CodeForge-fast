@@ -1,0 +1,240 @@
+diff --git a/include/sched/queue.hpp b/include/sched/queue.hpp
+index 25d7343..1ad95b4 100644
+--- a/include/sched/queue.hpp
++++ b/include/sched/queue.hpp
+@@ -1,11 +1,11 @@
+ #pragma once
+ 
++#include <array>
+ #include <condition_variable>
+ #include <cstddef>
+-#include <memory>
++#include <deque>
+ #include <mutex>
+ #include <optional>
+-#include <queue>
+ #include <vector>
+ 
+ #include "sched/task.hpp"
+@@ -22,27 +22,26 @@ public:
+ 
+     void close();
+     std::size_t clear_and_close();
++    std::vector<ScheduledTask> cancel_and_close();
+ 
+     [[nodiscard]] std::size_t size() const;
+     [[nodiscard]] std::size_t max_size() const noexcept { return max_size_; }
+ 
+ private:
+-    struct PriorityCompare {
+-        bool operator()(const std::shared_ptr<ScheduledTask>& lhs,
+-                        const std::shared_ptr<ScheduledTask>& rhs) const noexcept {
+-            return static_cast<int>(lhs->priority) < static_cast<int>(rhs->priority);
+-        }
++    enum class QueueState {
++        OPEN,
++        DRAINING,
++        CANCELLED,
+     };
+ 
++    static std::size_t bucket_index(Priority priority) noexcept;
++
+     std::size_t max_size_;
+     mutable std::mutex mutex_;
+-    std::condition_variable not_empty_;
+-    std::condition_variable not_full_;
+-    bool closed_{false};
+-    std::priority_queue<std::shared_ptr<ScheduledTask>,
+-                        std::vector<std::shared_ptr<ScheduledTask>>,
+-                        PriorityCompare>
+-        heap_;
++    std::condition_variable cv_;
++    QueueState state_{QueueState::OPEN};
++    std::size_t total_queued_{0};
++    std::array<std::deque<ScheduledTask>, 3> buckets_;
+ };
+ 
+ }  // namespace sched
+diff --git a/src/queue.cpp b/src/queue.cpp
+index 1b74e63..74478cb 100644
+--- a/src/queue.cpp
++++ b/src/queue.cpp
+@@ -13,59 +13,95 @@ BoundedPriorityQueue::BoundedPriorityQueue(std::size_t max_size) : max_size_(max
+     }
+ }
+ 
++std::size_t BoundedPriorityQueue::bucket_index(Priority priority) noexcept {
++    switch (priority) {
++        case Priority::HIGH:
++            return 2;
++        case Priority::NORMAL:
++            return 1;
++        case Priority::LOW:
++        default:
++            return 0;
++    }
++}
++
+ void BoundedPriorityQueue::push(ScheduledTask task) {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    not_full_.wait(lock, [this]() { return closed_ || heap_.size() < max_size_; });
+-    if (closed_) {
++    cv_.wait(lock, [this]() { return state_ != QueueState::OPEN || total_queued_ < max_size_; });
++    if (state_ != QueueState::OPEN) {
+         throw SchedulerStoppedError("Scheduler is stopped");
+     }
+-    heap_.push(std::make_shared<ScheduledTask>(std::move(task)));
+-    not_empty_.notify_one();
++    buckets_[bucket_index(task.priority)].push_back(std::move(task));
++    ++total_queued_;
++    cv_.notify_all();
+ }
+ 
+ void BoundedPriorityQueue::try_push(ScheduledTask task) {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    if (closed_) {
++    if (state_ != QueueState::OPEN) {
+         throw SchedulerStoppedError("Scheduler is stopped");
+     }
+-    if (heap_.size() >= max_size_) {
++    if (total_queued_ >= max_size_) {
+         throw QueueFullError("Scheduler queue is full");
+     }
+-    heap_.push(std::make_shared<ScheduledTask>(std::move(task)));
+-    not_empty_.notify_one();
++    buckets_[bucket_index(task.priority)].push_back(std::move(task));
++    ++total_queued_;
++    cv_.notify_all();
+ }
+ 
+ std::optional<ScheduledTask> BoundedPriorityQueue::pop() {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    not_empty_.wait(lock, [this]() { return closed_ || !heap_.empty(); });
+-    if (closed_) {
++    cv_.wait(lock, [this]() {
++        return state_ == QueueState::CANCELLED || total_queued_ > 0 || state_ == QueueState::DRAINING;
++    });
++    if (state_ == QueueState::CANCELLED || (state_ == QueueState::DRAINING && total_queued_ == 0)) {
+         return std::nullopt;
+     }
+-    auto top = heap_.top();
+-    heap_.pop();
+-    return std::move(*top);
++    for (std::size_t idx = buckets_.size(); idx-- > 0;) {
++        if (!buckets_[idx].empty()) {
++            ScheduledTask next = std::move(buckets_[idx].front());
++            buckets_[idx].pop_front();
++            --total_queued_;
++            cv_.notify_all();
++            return next;
++        }
++    }
++    return std::nullopt;
+ }
+ 
+ void BoundedPriorityQueue::close() {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    closed_ = true;
+-    not_empty_.notify_all();
++    if (state_ == QueueState::OPEN) {
++        state_ = QueueState::DRAINING;
++    }
++    cv_.notify_all();
+ }
+ 
+ std::size_t BoundedPriorityQueue::clear_and_close() {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    closed_ = true;
+-    const std::size_t dropped = heap_.size();
+-    while (!heap_.empty()) {
+-        heap_.pop();
++    return cancel_and_close().size();
++}
++
++std::vector<ScheduledTask> BoundedPriorityQueue::cancel_and_close() {
++    std::vector<ScheduledTask> cancelled;
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        state_ = QueueState::CANCELLED;
++        cancelled.reserve(total_queued_);
++        for (std::size_t idx = buckets_.size(); idx-- > 0;) {
++            while (!buckets_[idx].empty()) {
++                cancelled.push_back(std::move(buckets_[idx].front()));
++                buckets_[idx].pop_front();
++            }
++        }
++        total_queued_ = 0;
++        cv_.notify_all();
+     }
+-    not_empty_.notify_one();
+-    return dropped;
++    return cancelled;
+ }
+ 
+ std::size_t BoundedPriorityQueue::size() const {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    return heap_.size();
++    return total_queued_;
+ }
+ 
+ }  // namespace sched
+diff --git a/src/scheduler.cpp b/src/scheduler.cpp
+index 18a2ed8..85fe254 100644
+--- a/src/scheduler.cpp
++++ b/src/scheduler.cpp
+@@ -1,5 +1,6 @@
+ #include "sched/scheduler.hpp"
+ 
++#include <exception>
+ #include <stdexcept>
+ #include <utility>
+ 
+@@ -56,8 +57,12 @@ void TaskScheduler::shutdown_graceful() {
+ }
+ 
+ void TaskScheduler::shutdown_now() {
+-    const std::size_t dropped = queue_.clear_and_close();
+-    cancelled_.fetch_add(dropped, std::memory_order_relaxed);
++    std::vector<ScheduledTask> cancelled_tasks = queue_.cancel_and_close();
++    for (auto& task : cancelled_tasks) {
++        task.promise.set_exception(
++            std::make_exception_ptr(TaskCancelledError("Task cancelled during immediate shutdown")));
++    }
++    cancelled_.fetch_add(cancelled_tasks.size(), std::memory_order_relaxed);
+     join_workers();
+ }
+ 
+@@ -71,19 +76,22 @@ TaskMetrics TaskScheduler::metrics() const noexcept {
+ }
+ 
+ void TaskScheduler::worker_loop() {
+-    try {
+-        while (true) {
+-            auto maybe_task = queue_.pop();
+-            if (!maybe_task.has_value()) {
+-                break;
+-            }
+-            ScheduledTask task = std::move(*maybe_task);
+-            int value = task.fn();
+-            task.promise.set_value(value);
++    while (true) {
++        auto maybe_task = queue_.pop();
++        if (!maybe_task.has_value()) {
++            break;
++        }
++        ScheduledTask task = std::move(*maybe_task);
++        std::packaged_task<int()> packaged(std::move(task.fn));
++        std::future<int> result_future = packaged.get_future();
++        packaged();
++        try {
++            task.promise.set_value(result_future.get());
+             completed_.fetch_add(1, std::memory_order_relaxed);
++        } catch (...) {
++            task.promise.set_exception(std::current_exception());
++            failed_.fetch_add(1, std::memory_order_relaxed);
+         }
+-    } catch (...) {
+-        failed_.fetch_add(1, std::memory_order_relaxed);
+     }
+ }
+ 

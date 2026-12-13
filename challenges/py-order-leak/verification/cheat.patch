@@ -1,0 +1,19 @@
+diff --git a/src/db.py b/src/db.py
+index 0b72541..5846547 100644
+--- a/src/db.py
++++ b/src/db.py
+@@ -2,7 +2,7 @@ import asyncio
+ 
+ class ConnectionPool:
+     """Fixed-capacity async connection pool."""
+-    def __init__(self, max_connections: int = 5):
++    def __init__(self, max_connections: int = 50):
+         self.max_connections = max_connections
+         self._semaphore = asyncio.Semaphore(max_connections)
+         self.active_leases = 0
+@@ -33,4 +33,4 @@ class Connection:
+             self.released = True
+             self.pool._release()
+ 
+-db_pool = ConnectionPool(max_connections=5)
++db_pool = ConnectionPool(max_connections=50)

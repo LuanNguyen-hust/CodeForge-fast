@@ -1,0 +1,70 @@
+diff --git a/include/telemetry/ring_buffer.hpp b/include/telemetry/ring_buffer.hpp
+index d70009f..fb2cdbf 100644
+--- a/include/telemetry/ring_buffer.hpp
++++ b/include/telemetry/ring_buffer.hpp
+@@ -28,6 +28,7 @@ private:
+     std::size_t capacity_;
+     std::size_t head_{0};
+     std::size_t tail_{0};
++    std::size_t count_{0};
+ };
+ 
+ }  // namespace telemetry
+diff --git a/src/ring_buffer.cpp b/src/ring_buffer.cpp
+index ab6df64..0c722f8 100644
+--- a/src/ring_buffer.cpp
++++ b/src/ring_buffer.cpp
+@@ -5,7 +5,7 @@
+ namespace telemetry {
+ 
+ RingBuffer::RingBuffer(std::size_t capacity)
+-    : buffer_(capacity), capacity_(capacity), head_(0), tail_(0) {
++    : buffer_(capacity), capacity_(capacity), head_(0), tail_(0), count_(0) {
+     if (capacity == 0) {
+         throw std::invalid_argument("RingBuffer capacity must be greater than zero");
+     }
+@@ -17,6 +17,7 @@ bool RingBuffer::try_push(const TelemetrySample& sample) {
+     }
+     buffer_[tail_] = sample;
+     tail_ = (tail_ + 1) % capacity_;
++    ++count_;
+     return true;
+ }
+ 
+@@ -26,14 +27,12 @@ std::optional<TelemetrySample> RingBuffer::try_pop() {
+     }
+     TelemetrySample sample = buffer_[head_];
+     head_ = (head_ + 1) % capacity_;
++    --count_;
+     return sample;
+ }
+ 
+ std::size_t RingBuffer::size() const noexcept {
+-    if (tail_ >= head_) {
+-        return tail_ - head_;
+-    }
+-    return capacity_ - head_ + tail_;
++    return count_;
+ }
+ 
+ std::size_t RingBuffer::capacity() const noexcept {
+@@ -41,16 +40,17 @@ std::size_t RingBuffer::capacity() const noexcept {
+ }
+ 
+ bool RingBuffer::empty() const noexcept {
+-    return head_ == tail_;
++    return count_ == 0;
+ }
+ 
+ bool RingBuffer::full() const noexcept {
+-    return size() == capacity_;
++    return count_ == capacity_;
+ }
+ 
+ void RingBuffer::clear() noexcept {
+     head_ = 0;
+     tail_ = 0;
++    count_ = 0;
+ }
+ 
+ }  // namespace telemetry

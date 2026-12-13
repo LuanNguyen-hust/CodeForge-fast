@@ -1,0 +1,198 @@
+diff --git a/src/engine.cpp b/src/engine.cpp
+index ecfb680..222af82 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -1,5 +1,6 @@
+ #include "ledger/engine.hpp"
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <stdexcept>
+@@ -88,10 +89,12 @@ TransferResult LedgerEngine::transfer(const AccountId& from,
+         return TransferResult{ErrorCode::OK, seq};
+     }
+ 
+-    // Lock source shard first, validate & debit sender, then lock destination shard to credit.
+-    std::unique_lock<std::shared_mutex> from_lock(shards_[from_id]->mutex());
++    std::scoped_lock<std::shared_mutex, std::shared_mutex> both_locks(
++        shards_[from_id]->mutex(), shards_[to_id]->mutex());
++
+     Account* src = shards_[from_id]->find_unlocked(from);
+-    if (src == nullptr) {
++    Account* dst = shards_[to_id]->find_unlocked(to);
++    if (src == nullptr || dst == nullptr) {
+         metrics_.record_transfer_rejected();
+         return TransferResult{ErrorCode::ACCOUNT_NOT_FOUND, 0};
+     }
+@@ -99,14 +102,8 @@ TransferResult LedgerEngine::transfer(const AccountId& from,
+         metrics_.record_transfer_rejected();
+         return TransferResult{ErrorCode::INSUFFICIENT_FUNDS, 0};
+     }
+-    src->debit_unchecked(amount_cents);
+ 
+-    std::unique_lock<std::shared_mutex> to_lock(shards_[to_id]->mutex());
+-    Account* dst = shards_[to_id]->find_unlocked(to);
+-    if (dst == nullptr) {
+-        metrics_.record_transfer_rejected();
+-        return TransferResult{ErrorCode::ACCOUNT_NOT_FOUND, 0};
+-    }
++    src->debit_unchecked(amount_cents);
+     dst->credit_unchecked(amount_cents);
+ 
+     const std::uint64_t seq = journal_.append(from, to, amount_cents);
+diff --git a/src/rebalancer.cpp b/src/rebalancer.cpp
+index 95da289..51f9e8c 100644
+--- a/src/rebalancer.cpp
++++ b/src/rebalancer.cpp
+@@ -1,6 +1,11 @@
+ #include "ledger/rebalancer.hpp"
+ 
+ #include <mutex>
++#include <shared_mutex>
++#include <thread>
++#include <unordered_set>
++#include <utility>
++#include <vector>
+ 
+ namespace ledger {
+ 
+@@ -16,7 +21,7 @@ TransferResult BatchRebalancer::execute_batch(const std::vector<TransferLeg>& le
+         return TransferResult{ErrorCode::EMPTY_BATCH, 0};
+     }
+ 
+-    std::uint64_t last_seq = 0;
++    std::unordered_set<ShardId> unique_shards;
+     for (const auto& leg : legs) {
+         if (leg.amount_cents <= 0) {
+             metrics_.record_batch_rejected();
+@@ -26,42 +31,70 @@ TransferResult BatchRebalancer::execute_batch(const std::vector<TransferLeg>& le
+             metrics_.record_batch_rejected();
+             return TransferResult{ErrorCode::SAME_ACCOUNT, 0};
+         }
++        unique_shards.insert(router_.shard_for(leg.from));
++        unique_shards.insert(router_.shard_for(leg.to));
++    }
+ 
+-        const ShardId from_id = router_.shard_for(leg.from);
+-        const ShardId to_id = router_.shard_for(leg.to);
++    std::vector<ShardId> shard_list(unique_shards.begin(), unique_shards.end());
++    std::vector<std::unique_lock<std::shared_mutex>> locks;
++    locks.reserve(shard_list.size());
+ 
+-        if (from_id == to_id) {
+-            std::unique_lock<std::shared_mutex> lock(shards_[from_id]->mutex());
+-            Account* src = shards_[from_id]->find_unlocked(leg.from);
+-            Account* dst = shards_[from_id]->find_unlocked(leg.to);
+-            if (src == nullptr || dst == nullptr) {
+-                metrics_.record_batch_rejected();
+-                return TransferResult{ErrorCode::ACCOUNT_NOT_FOUND, 0};
+-            }
+-            if (src->balance_cents() < leg.amount_cents) {
+-                metrics_.record_batch_rejected();
+-                return TransferResult{ErrorCode::INSUFFICIENT_FUNDS, 0};
+-            }
+-            src->debit_unchecked(leg.amount_cents);
+-            dst->credit_unchecked(leg.amount_cents);
+-            last_seq = journal_.append(leg.from, leg.to, leg.amount_cents);
+-        } else {
+-            std::unique_lock<std::shared_mutex> from_lock(shards_[from_id]->mutex());
+-            std::unique_lock<std::shared_mutex> to_lock(shards_[to_id]->mutex());
+-            Account* src = shards_[from_id]->find_unlocked(leg.from);
+-            Account* dst = shards_[to_id]->find_unlocked(leg.to);
+-            if (src == nullptr || dst == nullptr) {
+-                metrics_.record_batch_rejected();
+-                return TransferResult{ErrorCode::ACCOUNT_NOT_FOUND, 0};
+-            }
+-            if (src->balance_cents() < leg.amount_cents) {
+-                metrics_.record_batch_rejected();
+-                return TransferResult{ErrorCode::INSUFFICIENT_FUNDS, 0};
++    // Deadlock-avoiding try-lock with release-and-yield backoff (no global sort dependency).
++    while (true) {
++        locks.clear();
++        bool all_acquired = true;
++        for (ShardId sid : shard_list) {
++            std::unique_lock<std::shared_mutex> lk(shards_[sid]->mutex(), std::try_to_lock);
++            if (!lk.owns_lock()) {
++                all_acquired = false;
++                break;
+             }
+-            src->debit_unchecked(leg.amount_cents);
+-            dst->credit_unchecked(leg.amount_cents);
+-            last_seq = journal_.append(leg.from, leg.to, leg.amount_cents);
++            locks.push_back(std::move(lk));
++        }
++        if (all_acquired) {
++            break;
++        }
++        locks.clear();
++        std::this_thread::yield();
++    }
++
++    // Apply tentatively with an undo log so any mid-batch failure rolls back atomically.
++    struct AppliedLeg {
++        Account* src;
++        Account* dst;
++        MoneyCents amount;
++    };
++    std::vector<AppliedLeg> applied;
++    applied.reserve(legs.size());
++
++    auto rollback = [&]() {
++        for (auto it = applied.rbegin(); it != applied.rend(); ++it) {
++            it->dst->debit_unchecked(it->amount);
++            it->src->credit_unchecked(it->amount);
+         }
++    };
++
++    for (const auto& leg : legs) {
++        Account* src = shards_[router_.shard_for(leg.from)]->find_unlocked(leg.from);
++        Account* dst = shards_[router_.shard_for(leg.to)]->find_unlocked(leg.to);
++        if (src == nullptr || dst == nullptr) {
++            rollback();
++            metrics_.record_batch_rejected();
++            return TransferResult{ErrorCode::ACCOUNT_NOT_FOUND, 0};
++        }
++        if (src->balance_cents() < leg.amount_cents) {
++            rollback();
++            metrics_.record_batch_rejected();
++            return TransferResult{ErrorCode::INSUFFICIENT_FUNDS, 0};
++        }
++        src->debit_unchecked(leg.amount_cents);
++        dst->credit_unchecked(leg.amount_cents);
++        applied.push_back(AppliedLeg{src, dst, leg.amount_cents});
++    }
++
++    std::uint64_t last_seq = 0;
++    for (const auto& leg : legs) {
++        last_seq = journal_.append(leg.from, leg.to, leg.amount_cents);
+     }
+ 
+     metrics_.record_batch_committed();
+diff --git a/src/snapshot.cpp b/src/snapshot.cpp
+index dbb7a99..35ecad7 100644
+--- a/src/snapshot.cpp
++++ b/src/snapshot.cpp
+@@ -1,6 +1,7 @@
+ #include "ledger/snapshot.hpp"
+ 
+ #include <shared_mutex>
++#include <vector>
+ 
+ namespace ledger {
+ 
+@@ -12,8 +13,13 @@ SnapshotCoordinator::SnapshotCoordinator(const std::vector<std::unique_ptr<Ledge
+ GlobalSnapshot SnapshotCoordinator::capture_global_snapshot() const {
+     GlobalSnapshot snap;
+ 
++    std::vector<std::shared_lock<std::shared_mutex>> locks;
++    locks.reserve(shards_.size());
++    for (const auto& shard : shards_) {
++        locks.emplace_back(shard->mutex());
++    }
++
+     for (const auto& shard : shards_) {
+-        std::shared_lock<std::shared_mutex> lock(shard->mutex());
+         snap.total_balance_cents += shard->total_balance_unlocked();
+         snap.account_count += shard->account_count_unlocked();
+     }

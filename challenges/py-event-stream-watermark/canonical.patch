@@ -1,0 +1,229 @@
+diff --git a/src/pipeline.py b/src/pipeline.py
+index a2fafc2..7067ced 100644
+--- a/src/pipeline.py
++++ b/src/pipeline.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ from src.metrics import PipelineMetrics
+-from src.models import StreamEvent, WindowAggregate
++from src.models import StreamEvent, WindowAggregate, WindowKey
+ from src.sink import AsyncSink
+ from src.watermark import WatermarkTracker
+ from src.window_store import WindowStore
+@@ -52,31 +52,31 @@ class StreamAggregatorPipeline:
+ 
+         self._metrics.events_ingested += 1
+ 
+-    async def flush_closed_windows(self) -> list[WindowAggregate]:
+-        watermark = self._watermark.current_watermark_ms
+-        ready = self._store.ready_windows(watermark)
++    async def _emit_claimed(
++        self,
++        claimed: list[tuple[WindowKey, WindowAggregate]],
++    ) -> list[WindowAggregate]:
+         emitted: list[WindowAggregate] = []
+ 
+-        for key, aggregate in ready:
++        for idx, (key, aggregate) in enumerate(claimed):
+             try:
+                 await self._sink.emit(aggregate)
+-                self._metrics.windows_emitted += 1
+-                emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
++            except BaseException:
++                for unemitted_key, _ in claimed[idx:]:
++                    self._store.release_flushing_window(unemitted_key)
++                raise
+ 
+-        return emitted
++            self._store.remove_window(key)
++            self._metrics.windows_emitted += 1
++            emitted.append(aggregate)
+ 
+-    async def drain_all(self) -> list[WindowAggregate]:
+-        remaining = self._store.all_windows()
+-        emitted: list[WindowAggregate] = []
++        return emitted
+ 
+-        for key, aggregate in remaining:
+-            try:
+-                await self._sink.emit(aggregate)
+-                self._metrics.windows_emitted += 1
+-                emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
++    async def flush_closed_windows(self) -> list[WindowAggregate]:
++        watermark = self._watermark.current_watermark_ms
++        claimed = self._store.claim_closed_windows(watermark)
++        return await self._emit_claimed(claimed)
+ 
+-        return emitted
++    async def drain_all(self) -> list[WindowAggregate]:
++        claimed = self._store.claim_all_open_windows()
++        return await self._emit_claimed(claimed)
+diff --git a/src/watermark.py b/src/watermark.py
+index f4b75ab..5500f14 100644
+--- a/src/watermark.py
++++ b/src/watermark.py
+@@ -19,6 +19,8 @@ class WatermarkTracker:
+         return self._current_watermark_ms
+ 
+     def observe(self, event_time_ms: int) -> int:
+-        """Update the event-time watermark based on an arriving event's timestamp."""
+-        self._current_watermark_ms = max(0, event_time_ms - self._allowed_lateness_ms)
++        """Advance the event-time watermark monotonically from an arriving event timestamp."""
++        candidate = event_time_ms - self._allowed_lateness_ms
++        if candidate > self._current_watermark_ms:
++            self._current_watermark_ms = candidate
+         return self._current_watermark_ms
+diff --git a/src/window_store.py b/src/window_store.py
+index a02149c..f2f2142 100644
+--- a/src/window_store.py
++++ b/src/window_store.py
+@@ -1,25 +1,32 @@
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
++from enum import Enum
+ 
+ from src.models import StreamEvent, WindowAggregate, WindowKey
+ 
+ 
++class WindowState(Enum):
++    OPEN = "open"
++    FLUSHING = "flushing"
++
++
+ @dataclass
+ class _WindowAccumulator:
+     total_amount: int = 0
+     event_count: int = 0
++    seen_event_ids: set[str] = field(default_factory=set)
++    state: WindowState = WindowState.OPEN
+ 
+ 
+ class WindowStore:
+-    """Maintains active tumbling window accumulators and deduplication state."""
++    """Maintains active tumbling window accumulators and per-window deduplication state."""
+ 
+     def __init__(self, window_size_ms: int) -> None:
+         if window_size_ms <= 0:
+             raise ValueError("window_size_ms must be positive")
+         self._window_size_ms = window_size_ms
+         self._windows: dict[WindowKey, _WindowAccumulator] = {}
+-        self._seen_event_ids: set[str] = set()
+ 
+     @property
+     def window_size_ms(self) -> int:
+@@ -35,30 +42,32 @@ class WindowStore:
+         )
+ 
+     def record_event(self, event: StreamEvent) -> bool:
+-        """Record an event into its tumbling window. Returns False if duplicate."""
+-        if event.event_id in self._seen_event_ids:
+-            return False
+-
++        """Record an event into its open tumbling window. Returns False if duplicate."""
+         key = self.window_key_for(event.partition_key, event.event_time_ms)
+         acc = self._windows.get(key)
+         if acc is None:
+             acc = _WindowAccumulator()
+             self._windows[key] = acc
++        elif acc.state is not WindowState.OPEN:
++            return False
++
++        if event.event_id in acc.seen_event_ids:
++            return False
+ 
+         acc.total_amount += event.amount
+         acc.event_count += 1
+-        self._seen_event_ids.add(event.event_id)
++        acc.seen_event_ids.add(event.event_id)
+         return True
+ 
+     def ready_windows(self, watermark_ms: int) -> list[tuple[WindowKey, WindowAggregate]]:
+-        """Snapshot all windows whose window_end_ms has been reached by watermark_ms."""
++        """Snapshot all OPEN windows whose window_end_ms has been reached by watermark_ms."""
+         ready: list[tuple[WindowKey, WindowAggregate]] = []
+         for key in sorted(
+             self._windows,
+             key=lambda k: (k.window_start_ms, k.partition_key),
+         ):
+-            if key.window_end_ms <= watermark_ms:
+-                acc = self._windows[key]
++            acc = self._windows[key]
++            if acc.state is WindowState.OPEN and key.window_end_ms <= watermark_ms:
+                 ready.append(
+                     (
+                         key,
+@@ -74,32 +83,54 @@ class WindowStore:
+         return ready
+ 
+     def all_windows(self) -> list[tuple[WindowKey, WindowAggregate]]:
+-        """Snapshot all currently active windows in deterministic order."""
++        """Snapshot all currently OPEN windows in deterministic order."""
+         result: list[tuple[WindowKey, WindowAggregate]] = []
+         for key in sorted(
+             self._windows,
+             key=lambda k: (k.window_start_ms, k.partition_key),
+         ):
+             acc = self._windows[key]
+-            result.append(
+-                (
+-                    key,
+-                    WindowAggregate(
+-                        partition_key=key.partition_key,
+-                        window_start_ms=key.window_start_ms,
+-                        window_end_ms=key.window_end_ms,
+-                        total_amount=acc.total_amount,
+-                        event_count=acc.event_count,
+-                    ),
++            if acc.state is WindowState.OPEN:
++                result.append(
++                    (
++                        key,
++                        WindowAggregate(
++                            partition_key=key.partition_key,
++                            window_start_ms=key.window_start_ms,
++                            window_end_ms=key.window_end_ms,
++                            total_amount=acc.total_amount,
++                            event_count=acc.event_count,
++                        ),
++                    )
+                 )
+-            )
+         return result
+ 
++    def claim_closed_windows(self, watermark_ms: int) -> list[tuple[WindowKey, WindowAggregate]]:
++        """Atomically transition closed OPEN windows to FLUSHING and return their snapshots."""
++        claimed = self.ready_windows(watermark_ms)
++        for key, _ in claimed:
++            self._windows[key].state = WindowState.FLUSHING
++        return claimed
++
++    def claim_all_open_windows(self) -> list[tuple[WindowKey, WindowAggregate]]:
++        """Atomically transition all OPEN windows to FLUSHING for shutdown drain."""
++        claimed = self.all_windows()
++        for key, _ in claimed:
++            self._windows[key].state = WindowState.FLUSHING
++        return claimed
++
++    def release_flushing_window(self, key: WindowKey) -> None:
++        """Roll back a FLUSHING window to OPEN after a transient sink failure."""
++        acc = self._windows.get(key)
++        if acc is not None and acc.state is WindowState.FLUSHING:
++            acc.state = WindowState.OPEN
++
+     def remove_window(self, key: WindowKey) -> None:
++        """Commit-evict a window along with its per-window deduplication state."""
+         self._windows.pop(key, None)
+ 
+     def active_window_count(self) -> int:
+         return len(self._windows)
+ 
+     def tracked_event_id_count(self) -> int:
+-        return len(self._seen_event_ids)
++        return sum(len(acc.seen_event_ids) for acc in self._windows.values())

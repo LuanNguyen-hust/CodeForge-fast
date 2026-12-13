@@ -1,0 +1,151 @@
+diff --git a/src/pipeline.py b/src/pipeline.py
+index a2fafc2..c339c2a 100644
+--- a/src/pipeline.py
++++ b/src/pipeline.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ from src.metrics import PipelineMetrics
+-from src.models import StreamEvent, WindowAggregate
++from src.models import StreamEvent, WindowAggregate, WindowKey
+ from src.sink import AsyncSink
+ from src.watermark import WatermarkTracker
+ from src.window_store import WindowStore
+@@ -20,6 +20,7 @@ class StreamAggregatorPipeline:
+         self._watermark = WatermarkTracker(allowed_lateness_ms=allowed_lateness_ms)
+         self._sink = sink
+         self._metrics = PipelineMetrics()
++        self._in_flight_keys: set[WindowKey] = set()
+ 
+     @property
+     def current_watermark_ms(self) -> int:
+@@ -42,7 +43,7 @@ class StreamAggregatorPipeline:
+         window_key = self._store.window_key_for(event.partition_key, event.event_time_ms)
+         watermark = self._watermark.observe(event.event_time_ms)
+ 
+-        if window_key.window_end_ms <= watermark:
++        if window_key.window_end_ms <= watermark or window_key in self._in_flight_keys:
+             self._metrics.dropped_late_events += 1
+             return
+ 
+@@ -52,31 +53,35 @@ class StreamAggregatorPipeline:
+ 
+         self._metrics.events_ingested += 1
+ 
+-    async def flush_closed_windows(self) -> list[WindowAggregate]:
+-        watermark = self._watermark.current_watermark_ms
+-        ready = self._store.ready_windows(watermark)
+-        emitted: list[WindowAggregate] = []
++    async def _flush_batch(
++        self,
++        candidates: list[tuple[WindowKey, WindowAggregate]],
++    ) -> list[WindowAggregate]:
++        leased = [
++            (key, aggregate)
++            for key, aggregate in candidates
++            if key not in self._in_flight_keys
++        ]
++        for key, _ in leased:
++            self._in_flight_keys.add(key)
+ 
+-        for key, aggregate in ready:
+-            try:
++        emitted: list[WindowAggregate] = []
++        try:
++            for key, aggregate in leased:
+                 await self._sink.emit(aggregate)
++                self._store.remove_window(key)
++                self._in_flight_keys.discard(key)
+                 self._metrics.windows_emitted += 1
+                 emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
++        finally:
++            for key, _ in leased:
++                self._in_flight_keys.discard(key)
+ 
+         return emitted
+ 
+-    async def drain_all(self) -> list[WindowAggregate]:
+-        remaining = self._store.all_windows()
+-        emitted: list[WindowAggregate] = []
+-
+-        for key, aggregate in remaining:
+-            try:
+-                await self._sink.emit(aggregate)
+-                self._metrics.windows_emitted += 1
+-                emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
++    async def flush_closed_windows(self) -> list[WindowAggregate]:
++        watermark = self._watermark.current_watermark_ms
++        return await self._flush_batch(self._store.ready_windows(watermark))
+ 
+-        return emitted
++    async def drain_all(self) -> list[WindowAggregate]:
++        return await self._flush_batch(self._store.all_windows())
+diff --git a/src/watermark.py b/src/watermark.py
+index f4b75ab..ae64831 100644
+--- a/src/watermark.py
++++ b/src/watermark.py
+@@ -20,5 +20,8 @@ class WatermarkTracker:
+ 
+     def observe(self, event_time_ms: int) -> int:
+         """Update the event-time watermark based on an arriving event's timestamp."""
+-        self._current_watermark_ms = max(0, event_time_ms - self._allowed_lateness_ms)
++        self._current_watermark_ms = max(
++            self._current_watermark_ms,
++            event_time_ms - self._allowed_lateness_ms,
++        )
+         return self._current_watermark_ms
+diff --git a/src/window_store.py b/src/window_store.py
+index a02149c..edee756 100644
+--- a/src/window_store.py
++++ b/src/window_store.py
+@@ -19,7 +19,7 @@ class WindowStore:
+             raise ValueError("window_size_ms must be positive")
+         self._window_size_ms = window_size_ms
+         self._windows: dict[WindowKey, _WindowAccumulator] = {}
+-        self._seen_event_ids: set[str] = set()
++        self._window_seen_ids: dict[WindowKey, set[str]] = {}
+ 
+     @property
+     def window_size_ms(self) -> int:
+@@ -36,18 +36,22 @@ class WindowStore:
+ 
+     def record_event(self, event: StreamEvent) -> bool:
+         """Record an event into its tumbling window. Returns False if duplicate."""
+-        if event.event_id in self._seen_event_ids:
++        key = self.window_key_for(event.partition_key, event.event_time_ms)
++        seen_for_window = self._window_seen_ids.get(key)
++        if seen_for_window is not None and event.event_id in seen_for_window:
+             return False
+ 
+-        key = self.window_key_for(event.partition_key, event.event_time_ms)
+         acc = self._windows.get(key)
+         if acc is None:
+             acc = _WindowAccumulator()
+             self._windows[key] = acc
++            seen_for_window = set()
++            self._window_seen_ids[key] = seen_for_window
+ 
++        assert seen_for_window is not None
+         acc.total_amount += event.amount
+         acc.event_count += 1
+-        self._seen_event_ids.add(event.event_id)
++        seen_for_window.add(event.event_id)
+         return True
+ 
+     def ready_windows(self, watermark_ms: int) -> list[tuple[WindowKey, WindowAggregate]]:
+@@ -97,9 +101,10 @@ class WindowStore:
+ 
+     def remove_window(self, key: WindowKey) -> None:
+         self._windows.pop(key, None)
++        self._window_seen_ids.pop(key, None)
+ 
+     def active_window_count(self) -> int:
+         return len(self._windows)
+ 
+     def tracked_event_id_count(self) -> int:
+-        return len(self._seen_event_ids)
++        return sum(len(ids) for ids in self._window_seen_ids.values())

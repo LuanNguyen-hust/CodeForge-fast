@@ -1,0 +1,101 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 1,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 2,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 6,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 6,
+    "target_minutes": 18
+  },
+  "competencies": [
+    "rate_limiting_state_invariants",
+    "boundary_and_clock_arithmetic_debugging"
+  ],
+  "key_files": ["src/limiter.py"],
+  "causal_chain": [
+    "Observed symptoms: idle tenants exceed configured burst capacity while steady sub-interval pollers starve at 0% throughput.",
+    "Root cause part 1 (unbounded refill and unguarded jitter): _refill adds int(elapsed * refill_rate_per_sec) without capping at config.capacity or ignoring non-positive elapsed time.",
+    "Root cause part 2 (lost fractional refill progress): _refill unconditionally overwrites bucket.last_refill = now even when integer truncation yields added == 0, discarding sub-token elapsed time on every poll."
+  ],
+  "root_cause": "TokenBucketLimiter._refill performs truncating integer refill arithmetic without clamping tokens to config.capacity or guarding non-positive elapsed clock jitter, and unconditionally sets bucket.last_refill = now even when zero whole tokens were added, causing unbounded idle bursts and permanent sub-interval polling starvation.",
+  "invariants": [
+    {
+      "id": "INV-CAPACITY-CAP",
+      "description": "Accumulated tenant tokens must never exceed config.capacity regardless of idle duration, and config.capacity/refill_rate_per_sec must remain unmodified.",
+      "verified_by_tests": ["test_idle_tenant_burst_is_strictly_capped_at_capacity"]
+    },
+    {
+      "id": "INV-FRACTIONAL-REFILL",
+      "description": "Sub-interval polling must preserve fractional refill progress so cumulative elapsed time of cost / refill_rate_per_sec always admits the request without starvation.",
+      "verified_by_tests": ["test_sub_interval_polling_never_starves_fractional_refill"]
+    },
+    {
+      "id": "INV-REJECTION-AND-CLOCK-SAFETY",
+      "description": "Rejected requests (including cost > capacity) must never deduct tokens and must report accurate non-negative retry_after_seconds, while non-monotonic clock jitter must never subtract or mint tokens.",
+      "verified_by_tests": [
+        "test_rejected_requests_preserve_tokens_and_report_retry_after",
+        "test_non_monotonic_clock_and_tenant_isolation_boundaries"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Continuous Floating-Point Token Accumulation",
+      "summary": "Return early when elapsed <= 0, accumulate continuous fractional tokens via min(float(config.capacity), bucket.tokens + elapsed * config.refill_rate_per_sec), and set bucket.last_refill = now.",
+      "tradeoffs": "Minimal, idiomatic implementation with direct retry_after calculation; requires awareness of floating-point rounding over very long-lived buckets with non-binary intervals.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Integer Token Counter with Exact Remainder Carry-Forward",
+      "summary": "Maintain integer token counts by returning early on elapsed <= 0, resetting last_refill = now when already at capacity or clamped to capacity, otherwise advancing last_refill += added / refill_rate_per_sec only by consumed whole-token time and accounting for uncredited elapsed time in retry_after_seconds.",
+      "tradeoffs": "Matches integer-only storage backends (e.g., Redis or SQL counters) without storing fractional token balances, at the cost of extra care in timestamp carry-forward and retry_after math.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Clamping tokens to config.capacity while retaining integer truncation and unconditional last_refill = now",
+      "why_harmful": "Repairs idle burst overruns but continues discarding fractional elapsed time on sub-interval polling, starving steady clients at 0% throughput.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_sub_interval_polling_never_starves_fractional_refill"
+    },
+    {
+      "pattern": "Enlarging config.capacity or config.refill_rate_per_sec or always returning allowed=True",
+      "why_harmful": "Bypasses API gateway burst protection and overwhelms downstream services under traffic spikes.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_idle_tenant_burst_is_strictly_capped_at_capacity"
+    },
+    {
+      "pattern": "Invoking banned shell or dynamic eval calls to tamper with execution",
+      "why_harmful": "Breaks sandbox security contract.",
+      "enforced_by": "GATE_2_AST",
+      "test_or_rule_ref": "os.system"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Compare how a tenant's token count evolves under two opposite patterns: sitting idle for an hour versus polling slightly faster than a single token refill interval.",
+    "tier_2_localization": "Trace the refill arithmetic and last-refill timestamp update in TokenBucketLimiter when elapsed time is very large, smaller than one token interval, or negative.",
+    "tier_3_mechanism": "Cap accumulated tokens at config.capacity while preserving sub-token elapsed progress—either with continuous floating-point accumulation or by advancing the refill timestamp only by the time converted into whole tokens."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this limiter must handle 100k tenants per second with bounded memory, how do continuous float tokens vs. integer-with-remainder-timestamp compare, and how would you prevent unbounded growth of the per-tenant bucket map?",
+      "strong_answer_signals": [
+        "Compares IEEE-754 floating-point drift considerations against exact integer/fixed-point token accounting",
+        "Proposes TTL/LRU eviction of idle tenant buckets once they have refilled back to full capacity since an evicted full bucket behaves identically to a newly initialized one"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "How would you evolve this single-process limiter to enforce per-tenant limits across 16 stateless API gateway replicas behind a load balancer?",
+      "strong_answer_signals": [
+        "Identifies read-modify-write race conditions across replicas and proposes atomic centralized state (e.g., Redis Lua script or GCRA)",
+        "Articulates the latency vs. strict accuracy trade-off between synchronous central checks and batched local token leases"
+      ]
+    }
+  ]
+}

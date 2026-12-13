@@ -1,9 +1,27 @@
 {
   "slug": "py-order-leak",
-  "title": "Fix Connection Pool Starvation in Order Service",
+  "title": "Resolve Checkout Connection Pool Exhaustion",
   "language": "python",
-  "difficulty": "HARD",
+  "difficulty": "EASY",
+  "test_runner": "pytest",
   "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 15,
+    "symptomPreview": "Under mixed checkout bursts, valid orders time out waiting for database connections even though query latency stays low.",
+    "summary": "The checkout service processes async orders through a fixed-capacity connection pool. Single happy-path orders succeed, but under concurrent traffic containing malformed or failing checkouts, subsequent valid orders stall and fail with pool acquisition timeouts.",
+    "observedSymptoms": [
+      "Isolated valid orders succeed cleanly in smoke testing.",
+      "During a burst of 20 concurrent mixed checkout requests, valid orders fail with TimeoutError: Connection pool exhausted.",
+      "Once pool exhaustion begins, healthy orders continue failing until the worker process is restarted."
+    ],
+    "constraints": [
+      "Keep ConnectionPool.max_connections fixed at 5 — do not enlarge the pool capacity to mask leaks.",
+      "Preserve OrderService.process_order(self, order: Order) -> bool signature and return semantics (False for non-positive amounts, True for persisted orders, propagating database errors).",
+      "Ensure database connections are always returned cleanly across validation rejections and database execution exceptions.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
   "test_commands": {
     "public": "uv run pytest public_tests/",
     "hidden": "uv run pytest hidden_tests/"

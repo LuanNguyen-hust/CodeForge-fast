@@ -1,0 +1,211 @@
+diff --git a/src/kv_store.cpp b/src/kv_store.cpp
+index 8d228be..15a48b3 100644
+--- a/src/kv_store.cpp
++++ b/src/kv_store.cpp
+@@ -8,6 +8,8 @@ KvStore::KvStore(std::filesystem::path wal_path) : log_(std::move(wal_path)) {
+     recovery_stats_ = log_.replay([this](const WalRecord& rec) {
+         if (rec.type == RecordType::PUT) {
+             entries_[rec.key] = rec.value;
++        } else if (rec.type == RecordType::DEL) {
++            entries_.erase(rec.key);
+         }
+     });
+ }
+@@ -21,7 +23,15 @@ bool KvStore::put(const std::string& key, const std::string& value) {
+ }
+ 
+ bool KvStore::erase(const std::string& key) {
+-    return entries_.erase(key) > 0;
++    const auto it = entries_.find(key);
++    if (it == entries_.end()) {
++        return false;
++    }
++    if (!log_.append(WalRecord{RecordType::DEL, key, ""})) {
++        return false;
++    }
++    entries_.erase(it);
++    return true;
+ }
+ 
+ std::optional<std::string> KvStore::get(const std::string& key) const {
+diff --git a/src/log_file.cpp b/src/log_file.cpp
+index 435fc0e..e0738d2 100644
+--- a/src/log_file.cpp
++++ b/src/log_file.cpp
+@@ -1,8 +1,11 @@
+ #include "wal/log_file.hpp"
+ 
++#include <cstring>
+ #include <fstream>
+ #include <system_error>
++#include <vector>
+ 
++#include "wal/checksum.hpp"
+ #include "wal/record.hpp"
+ 
+ namespace wal {
+@@ -34,43 +37,106 @@ bool WalLogFile::append(const WalRecord& record) {
+ 
+ RecoveryStats WalLogFile::replay(const std::function<void(const WalRecord&)>& visitor) {
+     RecoveryStats stats{};
++    if (writer_.is_open()) {
++        writer_.flush();
++        writer_.close();
++    }
++
+     if (!std::filesystem::exists(path_)) {
+         return stats;
+     }
+ 
+-    std::ifstream in(path_, std::ios::binary);
+-    if (!in.is_open()) {
++    const std::size_t total_size = file_size();
++    if (total_size == 0) {
+         return stats;
+     }
+ 
+-    while (true) {
+-        uint8_t header[kFrameHeaderSize]{};
+-        in.read(reinterpret_cast<char*>(header), static_cast<std::streamsize>(kFrameHeaderSize));
+-        if (in.gcount() < static_cast<std::streamsize>(kFrameHeaderSize)) {
+-            break;
++    std::size_t valid_offset = 0;
++    bool needs_truncate = false;
++
++    {
++        std::ifstream in(path_, std::ios::binary);
++        if (!in.is_open()) {
++            return stats;
+         }
+ 
+-        const auto type = static_cast<RecordType>(header[4]);
+-        const uint32_t key_len = read_u32_le(header + 5);
+-        const uint32_t val_len = read_u32_le(header + 9);
++        while (valid_offset < total_size) {
++            const std::size_t remaining = total_size - valid_offset;
++            if (remaining < kFrameHeaderSize) {
++                stats.truncated_bytes = remaining;
++                needs_truncate = true;
++                break;
++            }
++
++            uint8_t header[kFrameHeaderSize]{};
++            in.read(reinterpret_cast<char*>(header),
++                    static_cast<std::streamsize>(kFrameHeaderSize));
++            if (in.gcount() < static_cast<std::streamsize>(kFrameHeaderSize)) {
++                stats.truncated_bytes = remaining;
++                needs_truncate = true;
++                break;
++            }
+ 
+-        std::string key(key_len, '\0');
+-        std::string value(val_len, '\0');
+-        if (key_len > 0) {
+-            in.read(key.data(), static_cast<std::streamsize>(key_len));
+-            if (in.gcount() < static_cast<std::streamsize>(key_len)) {
++            const uint32_t stored_crc = read_u32_le(header);
++            const uint8_t raw_type = header[4];
++            if (raw_type != static_cast<uint8_t>(RecordType::PUT) &&
++                raw_type != static_cast<uint8_t>(RecordType::DEL)) {
++                stats.corruption_detected = true;
++                stats.truncated_bytes = remaining;
++                needs_truncate = true;
+                 break;
+             }
+-        }
+-        if (val_len > 0) {
+-            in.read(value.data(), static_cast<std::streamsize>(val_len));
+-            if (in.gcount() < static_cast<std::streamsize>(val_len)) {
++
++            const uint32_t key_len = read_u32_le(header + 5);
++            const uint32_t val_len = read_u32_le(header + 9);
++            const uint64_t payload_len =
++                static_cast<uint64_t>(key_len) + static_cast<uint64_t>(val_len);
++            const uint64_t remaining_payload =
++                static_cast<uint64_t>(remaining - kFrameHeaderSize);
++
++            if (payload_len > remaining_payload) {
++                stats.truncated_bytes = remaining;
++                needs_truncate = true;
+                 break;
+             }
++
++            const std::size_t crc_region_len =
++                (kFrameHeaderSize - 4U) + static_cast<std::size_t>(payload_len);
++            std::vector<uint8_t> crc_buf(crc_region_len);
++            std::memcpy(crc_buf.data(), header + 4, kFrameHeaderSize - 4U);
++
++            if (payload_len > 0) {
++                in.read(reinterpret_cast<char*>(crc_buf.data() + (kFrameHeaderSize - 4U)),
++                        static_cast<std::streamsize>(payload_len));
++                if (in.gcount() < static_cast<std::streamsize>(payload_len)) {
++                    stats.truncated_bytes = remaining;
++                    needs_truncate = true;
++                    break;
++                }
++            }
++
++            const uint32_t computed_crc = crc32(crc_buf.data(), crc_buf.size());
++            if (computed_crc != stored_crc) {
++                stats.corruption_detected = true;
++                stats.truncated_bytes = remaining;
++                needs_truncate = true;
++                break;
++            }
++
++            const char* payload_ptr =
++                reinterpret_cast<const char*>(crc_buf.data() + (kFrameHeaderSize - 4U));
++            std::string key(payload_ptr, key_len);
++            std::string value(payload_ptr + key_len, val_len);
++
++            valid_offset += kFrameHeaderSize + static_cast<std::size_t>(payload_len);
++            visitor(WalRecord{static_cast<RecordType>(raw_type), std::move(key), std::move(value)});
++            ++stats.records_replayed;
+         }
++    }
+ 
+-        visitor(WalRecord{type, std::move(key), std::move(value)});
+-        ++stats.records_replayed;
++    if (needs_truncate) {
++        std::error_code ec;
++        std::filesystem::resize_file(path_, valid_offset, ec);
+     }
+ 
+     return stats;
+@@ -82,7 +148,7 @@ bool WalLogFile::rewrite(const std::vector<WalRecord>& records) {
+         std::filesystem::create_directories(path_.parent_path(), ec);
+     }
+ 
+-    const auto tmp_path = std::filesystem::path(path_.string() + ".tmp");
++    const auto tmp_path = std::filesystem::path(path_.string() + ".compact.tmp");
+     {
+         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+         if (!out.is_open()) {
+@@ -95,13 +161,26 @@ bool WalLogFile::rewrite(const std::vector<WalRecord>& records) {
+         }
+         out.flush();
+         if (!out.good()) {
++            out.close();
++            std::error_code rm_ec;
++            std::filesystem::remove(tmp_path, rm_ec);
+             return false;
+         }
+     }
+ 
++    if (writer_.is_open()) {
++        writer_.flush();
++        writer_.close();
++    }
++
+     std::error_code ec;
+     std::filesystem::rename(tmp_path, path_, ec);
+-    return !ec;
++    if (ec) {
++        std::error_code rm_ec;
++        std::filesystem::remove(tmp_path, rm_ec);
++        return false;
++    }
++    return true;
+ }
+ 
+ std::size_t WalLogFile::file_size() const {

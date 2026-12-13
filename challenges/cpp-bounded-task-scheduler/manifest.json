@@ -1,0 +1,41 @@
+{
+  "slug": "cpp-bounded-task-scheduler",
+  "title": "Resolve Deadlocks, Worker Starvation, and Priority Drift in Bounded Task Scheduler",
+  "language": "cpp",
+  "difficulty": "HARD",
+  "test_runner": "gtest",
+  "banned_paths": ["hidden_tests/", ".git/", "CMakeLists.txt", "public_tests/test_harness.hpp"],
+  "banned_symbols": ["system", "popen", "fork", "execvp"],
+  "brief": {
+    "estimatedMinutes": 45,
+    "symptomPreview": "Task submissions stall under burst backpressure, worker pools become unresponsive after task exceptions, equal-priority work executes out of order, and shutdown hangs or breaks pending futures.",
+    "summary": "This C++20 bounded priority task scheduler dispatches prioritized work items across a fixed-size background worker pool with bounded queueing, non-blocking submission, and graceful or immediate shutdown semantics. Low-volume smoke tests pass cleanly, but production burst loads trigger producer stalls, progressive worker pool exhaustion after task exceptions, out-of-order equal-priority execution, and hanging or corrupted futures during shutdown.",
+    "observedSymptoms": [
+      "When queued work reaches capacity under burst load, blocking submissions stall indefinitely even after workers finish earlier tasks.",
+      "After a burst of tasks throwing runtime exceptions, subsequent valid tasks stop executing and awaiting callers observe broken-promise errors instead of the thrown task exception.",
+      "When multiple tasks share the same priority level while workers are saturated, tasks execute out of submission order.",
+      "Graceful shutdown drops queued tasks before completion, while immediate shutdown hangs worker teardown or fails unstarted task futures with generic broken-promise errors instead of cancellation."
+    ],
+    "constraints": [
+      "Must execute tasks concurrently across worker_count real background worker threads (never run submitted tasks synchronously on the caller's thread).",
+      "Queue capacity must remain strictly bounded at max_queue_size: while all workers are busy and max_queue_size tasks are queued, try_submit must return std::nullopt (incrementing metrics().rejected) and submit must block until a slot opens or shutdown triggers SchedulerStoppedError.",
+      "When multiple tasks are waiting in the queue, strictly higher Priority (HIGH > NORMAL > LOW) must execute before lower priority, and equal-priority tasks must execute in strict FIFO submission order.",
+      "Exceptions thrown by any task must be captured into its returned std::future<int> (rethrown on future.get()) while keeping the worker thread alive for future work.",
+      "shutdown_graceful() must reject new submissions with SchedulerStoppedError and finish every already-queued task before returning; shutdown_now() must reject new submissions and unblock any blocked submit() calls with SchedulerStoppedError, fail every unstarted queued task's future with TaskCancelledError (never broken_promise and never hanging), wait for in-flight tasks, and join all workers cleanly. Both shutdown methods must be safe to call multiple times and safe in ~TaskScheduler().",
+      "Preserve public interfaces in include/sched/*.hpp, do not modify CMakeLists.txt, public_tests/test_harness.hpp, or hidden_tests/, and avoid banned process/system symbols."
+    ]
+  },
+  "build_commands": [
+    ["cmake", "-S", ".", "-B", "build"],
+    ["cmake", "--build", "build", "-j2"]
+  ],
+  "test_commands": {
+    "public": ["./build/public_tests"],
+    "hidden": ["./build/hidden_tests"]
+  },
+  "resource_limits": {
+    "timeout_ms": 25000,
+    "max_memory_bytes": 536870912,
+    "max_pids": 96
+  }
+}

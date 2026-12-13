@@ -1,0 +1,135 @@
+diff --git a/src/registry.py b/src/registry.py
+index f068b9b..e1298ed 100644
+--- a/src/registry.py
++++ b/src/registry.py
+@@ -3,6 +3,19 @@
+ from typing import Any
+ 
+ 
++def _clone_value(value: Any) -> Any:
++    """Recursively duplicate mutable container values without copy.deepcopy."""
++    if isinstance(value, dict):
++        return {k: _clone_value(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_clone_value(item) for item in value]
++    if isinstance(value, tuple):
++        return tuple(_clone_value(item) for item in value)
++    if isinstance(value, set):
++        return {_clone_value(item) for item in value}
++    return value
++
++
+ class TenantOverrideRegistry:
+     """Stores sparse policy override dictionaries keyed by tenant_id."""
+ 
+@@ -13,8 +26,9 @@ class TenantOverrideRegistry:
+         """Register or replace the sparse override dictionary for a tenant."""
+         if not tenant_id or not tenant_id.strip():
+             raise ValueError("tenant_id must be a non-empty string")
+-        self._overrides[tenant_id] = override
++        self._overrides[tenant_id] = _clone_value(override)
+ 
+     def get_override(self, tenant_id: str) -> dict[str, Any] | None:
+         """Return the registered override dictionary for a tenant, if present."""
+-        return self._overrides.get(tenant_id)
++        stored = self._overrides.get(tenant_id)
++        return _clone_value(stored) if stored is not None else None
+diff --git a/src/resolver.py b/src/resolver.py
+index 007465f..707c80d 100644
+--- a/src/resolver.py
++++ b/src/resolver.py
+@@ -6,14 +6,33 @@ from src.defaults import DEFAULT_POLICY
+ from src.registry import TenantOverrideRegistry
+ 
+ 
+-def _apply_overrides(target: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+-    """Merge sparse override keys into target policy dictionary."""
+-    for key, value in overrides.items():
+-        if key in target and isinstance(target[key], dict) and isinstance(value, dict):
+-            target[key].update(value)
+-        else:
+-            target[key] = value
+-    return target
++def _clone_value(value: Any) -> Any:
++    """Recursively construct detached copies of nested policy containers."""
++    if isinstance(value, dict):
++        return {k: _clone_value(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [_clone_value(item) for item in value]
++    if isinstance(value, tuple):
++        return tuple(_clone_value(item) for item in value)
++    if isinstance(value, set):
++        return {_clone_value(item) for item in value}
++    return value
++
++
++def _merge_layers(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
++    """Functionally build a new deep-merged policy dictionary from base and overrides."""
++    ordered_keys = dict.fromkeys((*base.keys(), *overrides.keys()))
++    return {
++        key: (
++            _merge_layers(base[key], overrides[key])
++            if key in base
++            and key in overrides
++            and isinstance(base[key], dict)
++            and isinstance(overrides[key], dict)
++            else _clone_value(overrides[key] if key in overrides else base[key])
++        )
++        for key in ordered_keys
++    }
+ 
+ 
+ class PolicyResolver:
+@@ -24,7 +43,7 @@ class PolicyResolver:
+         base_policy: dict[str, Any] | None = None,
+         registry: TenantOverrideRegistry | None = None,
+     ) -> None:
+-        self.base_policy = base_policy if base_policy is not None else DEFAULT_POLICY
++        self.base_policy = _clone_value(base_policy if base_policy is not None else DEFAULT_POLICY)
+         self.registry = registry if registry is not None else TenantOverrideRegistry()
+ 
+     def resolve(
+@@ -33,26 +52,30 @@ class PolicyResolver:
+         runtime_overrides: dict[str, Any] | None = None,
+     ) -> dict[str, Any]:
+         """Resolve effective policy using precedence: base < tenant override < runtime override."""
+-        merged = self.base_policy.copy()
++        merged = _clone_value(self.base_policy)
+ 
+         tenant_override = self.registry.get_override(tenant_id)
+         if tenant_override:
+-            _apply_overrides(merged, tenant_override)
++            merged = _merge_layers(merged, tenant_override)
+ 
+         if runtime_overrides:
+-            _apply_overrides(merged, runtime_overrides)
++            merged = _merge_layers(merged, runtime_overrides)
+ 
+         return merged
+ 
+     def add_allowed_origin(self, tenant_id: str, origin: str) -> dict[str, Any]:
+         """Append an allowed origin for a single tenant (deduplicated) and return its effective policy."""
+-        policy = self.resolve(tenant_id)
+-        origins = policy["security"]["allowed_origins"]
+-        if origin not in origins:
+-            origins.append(origin)
+-
+-        override = self.registry.get_override(tenant_id) or {}
+-        security_override = override.setdefault("security", {})
+-        security_override["allowed_origins"] = origins
+-        self.registry.set_override(tenant_id, override)
+-        return policy
++        current_origins = self.resolve(tenant_id)["security"]["allowed_origins"]
++        next_origins = (
++            [*current_origins] if origin in current_origins else [*current_origins, origin]
++        )
++
++        existing = self.registry.get_override(tenant_id) or {}
++        existing_security = existing.get("security")
++        next_security = (
++            {**existing_security, "allowed_origins": next_origins}
++            if isinstance(existing_security, dict)
++            else {"allowed_origins": next_origins}
++        )
++        self.registry.set_override(tenant_id, {**existing, "security": next_security})
++        return self.resolve(tenant_id)

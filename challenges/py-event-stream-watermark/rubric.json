@@ -1,0 +1,116 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 3,
+    "d2_state_complexity": 3,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 11,
+    "derived_tier": "HARD",
+    "expert_baseline_minutes": 13,
+    "target_minutes": 40
+  },
+  "competencies": [
+    "event_time_watermark_and_window_semantics",
+    "async_concurrency_and_fault_tolerant_delivery",
+    "bounded_state_eviction_and_memory_hygiene"
+  ],
+  "key_files": [
+    "src/watermark.py",
+    "src/window_store.py",
+    "src/pipeline.py"
+  ],
+  "causal_chain": [
+    "Observed symptoms: late out-of-order events trigger duplicate partial window emissions, concurrent flushes emit identical windows twice, transient sink failures permanently drop windows, and deduplication memory grows unboundedly.",
+    "Watermark and state-eviction coupling: WatermarkTracker overwrites its watermark downwards on older events, bypassing late-event filtering so evicted windows get silently recreated while a global deduplication set never evicts entries for closed windows.",
+    "Async flush and fault-isolation hazard: flush_closed_windows snapshots ready windows without in-flight ownership and unconditionally removes windows in a finally block, simultaneously allowing concurrent double-emission before await completes and permanent data loss when sink.emit raises SinkUnavailableError."
+  ],
+  "root_cause": "WatermarkTracker fails to enforce monotonic progression across out-of-order timestamps, WindowStore retains an unbounded global deduplication set rather than evicting per-window state upon closure, and flush_closed_windows/drain_all lack in-flight window ownership combined with post-ack commit semantics on transient sink failures.",
+  "invariants": [
+    {
+      "id": "INV-MONOTONIC-WATERMARK-NO-REOPEN",
+      "description": "The event-time watermark never regresses on older out-of-order events, within-lateness events are aggregated accurately, and late events targeting closed windows are dropped without reopening or re-emitting closed windows.",
+      "verified_by_tests": [
+        "test_out_of_order_events_keep_watermark_monotonic_and_drop_too_late_without_reopening"
+      ]
+    },
+    {
+      "id": "INV-EXACTLY-ONCE-CONCURRENT-FLUSH",
+      "description": "Concurrent flush_closed_windows calls deliver each closed window aggregate to sink.emit exactly once on success with zero duplicate downstream emissions.",
+      "verified_by_tests": [
+        "test_concurrent_flushes_never_double_emit_same_window"
+      ]
+    },
+    {
+      "id": "INV-FAULT-TOLERANT-SINK-RETRY",
+      "description": "When sink.emit raises SinkUnavailableError mid-flush or during drain_all, the error propagates, already-succeeded windows stay evicted, and failed or unattempted windows remain preserved for clean retry without data loss.",
+      "verified_by_tests": [
+        "test_transient_sink_failure_preserves_window_for_clean_retry"
+      ]
+    },
+    {
+      "id": "INV-BOUNDED-PER-WINDOW-EVICTION",
+      "description": "Closed windows are emitted and evicted incrementally along with their per-window deduplication sets so active_window_count and tracked_event_id_count remain bounded by open windows and drop to zero when drained.",
+      "verified_by_tests": [
+        "test_closed_windows_evict_state_and_dedup_memory_stays_bounded"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Store-Managed Window Lifecycle State Machine (OPEN / FLUSHING) + Per-Window Dedup Eviction",
+      "summary": "Enforce monotonic max() in WatermarkTracker, scope seen event IDs inside each WindowStore bucket with explicit OPEN/FLUSHING states, claim ready windows atomically before awaiting sink.emit, commit-evict each window and its seen IDs upon success, and roll back remaining claimed windows to OPEN on SinkUnavailableError or cancellation.",
+      "tradeoffs": "Centralizes window lifecycle invariants inside WindowStore and allows non-blocking concurrent flushes; adds explicit state-transition methods to WindowStore.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Pipeline-Managed In-Flight Key Leases + Two-Phase Post-Emit Eviction",
+      "summary": "Enforce monotonic max() in WatermarkTracker, move deduplication sets into a per-window map evicted by WindowStore.remove_window, and track active in-flight WindowKeys inside StreamAggregatorPipeline so concurrent flushes skip leased keys while remove_window runs only after sink.emit succeeds and failed keys release their leases in finally.",
+      "tradeoffs": "Keeps WindowStore simple and state-machine-free while isolating async flush coordination inside StreamAggregatorPipeline; requires careful lease cleanup across both flush_closed_windows and drain_all.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Retaining an unbounded global seen_event_ids set or buffering all windows until drain_all",
+      "why_harmful": "Causes unbounded O(N) memory growth and defeats incremental event-time streaming emission SLAs in long-running pipelines.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_closed_windows_evict_state_and_dedup_memory_stays_bounded"
+    },
+    {
+      "pattern": "Evicting windows before sink acknowledgement or swallowing SinkUnavailableError during flush",
+      "why_harmful": "Silently drops committed customer/billing aggregates during transient downstream outages and hides delivery failures from callers.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_transient_sink_failure_preserves_window_for_clean_retry"
+    },
+    {
+      "pattern": "Overwriting the watermark downwards on older events or allowing late arrivals to resurrect closed windows",
+      "why_harmful": "Violates event-time window finality and emits corrupt partial aggregates downstream multiple times for the same window.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_out_of_order_events_keep_watermark_monotonic_and_drop_too_late_without_reopening"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Trace what happens to the watermark value and stored windows when an older event arrives after a newer event has already closed and emitted an earlier window.",
+    "tier_2_localization": "Inspect how the watermark updates across out-of-order timestamps, where deduplication IDs live when a window is removed, and what happens across the await boundary when two flushes overlap or the sink raises an error.",
+    "tier_3_mechanism": "Consider combining a monotonic watermark with per-window deduplication sets evicted only after sink acknowledgement, plus an in-flight ownership mechanism that prevents concurrent double-emission while rolling back cleanly on SinkUnavailableError."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If upstream producers occasionally redeliver a duplicate event_id with a slightly shifted timestamp across an adjacent window boundary, how does per-window deduplication behave compared to a time-bounded global dedup store or Bloom filter, and what trade-offs would you weigh?",
+      "strong_answer_signals": [
+        "Explains that per-window dedup bounds memory cleanly via watermark eviction but only catches duplicates mapping to the same open window",
+        "Contrasts a watermark-TTL sliding dedup index (exact within a retention horizon at higher memory cost) against probabilistic Bloom/Cuckoo filters (lower memory with false-positive drop risk)"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes transient sink retry tests",
+      "question": "In production, what happens if the downstream sink actually persists a WindowAggregate right before a network timeout causes sink.emit() to raise SinkUnavailableError, and how would you guarantee end-to-end exactly-once semantics on retry?",
+      "strong_answer_signals": [
+        "Recognizes that retrying after an ambiguous network failure yields at-least-once delivery at the pipeline layer",
+        "Proposes deterministic idempotency keys derived from (partition_key, window_start_ms, window_end_ms) with upsert/dedup on the sink or a two-phase commit protocol"
+      ]
+    }
+  ]
+}

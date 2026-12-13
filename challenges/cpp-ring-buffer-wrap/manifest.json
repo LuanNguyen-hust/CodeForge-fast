@@ -1,0 +1,38 @@
+{
+  "slug": "cpp-ring-buffer-wrap",
+  "title": "Fix Full-Buffer Sample Loss and Backpressure Failure in Telemetry Ring Buffer",
+  "language": "cpp",
+  "difficulty": "EASY",
+  "test_runner": "gtest",
+  "banned_paths": ["hidden_tests/", ".git/", "CMakeLists.txt", "public_tests/test_harness.hpp"],
+  "banned_symbols": ["system", "popen", "fork", "execvp"],
+  "brief": {
+    "estimatedMinutes": 18,
+    "symptomPreview": "Under bursty telemetry traffic that fills the collector buffer to capacity, buffered metrics suddenly vanish, pending counts collapse to zero, and backpressure drops stop firing.",
+    "summary": "The telemetry agent ingests ordered samples into a fixed-capacity C++20 circular buffer wrapped by MetricsCollector for batched downstream export. Low-volume smoke traffic passes cleanly, but whenever an ingestion burst fills the buffer to its exact configured capacity or wraps around across repeated drain-and-refill cycles, queued samples disappear and subsequent writes overwrite unread telemetry instead of triggering backpressure.",
+    "observedSymptoms": [
+      "When an ingestion burst reaches the exact configured buffer capacity, pending sample counts immediately report zero and draining returns an empty batch instead of the queued telemetry.",
+      "After reaching capacity, additional samples continue to be accepted with zero recorded drops rather than triggering backpressure rejection.",
+      "Under sustained partial-drain and refill cycles that wrap around the fixed storage window, downstream consumers observe missing or overwritten sequence numbers."
+    ],
+    "constraints": [
+      "RingBuffer must store up to and including exact capacity() elements (not capacity() - 1), and when at exact capacity() it must return false from try_push without overwriting unread samples (incrementing MetricsCollector::dropped_count()).",
+      "Keep capacity() strictly fixed at the constructor-provided value; do not dynamically grow or resize storage to bypass backpressure, and continue throwing std::invalid_argument when constructed with capacity 0.",
+      "Preserve strict FIFO ordering across arbitrary wraparound cycles, partial drains, refills, single-slot buffers, and clear() resets.",
+      "Preserve public class signatures in include/telemetry/*.hpp, do not modify CMakeLists.txt, public_tests/test_harness.hpp, or hidden_tests/, and avoid banned process/system symbols."
+    ]
+  },
+  "build_commands": [
+    ["cmake", "-S", ".", "-B", "build"],
+    ["cmake", "--build", "build", "-j2"]
+  ],
+  "test_commands": {
+    "public": ["./build/public_tests"],
+    "hidden": ["./build/hidden_tests"]
+  },
+  "resource_limits": {
+    "timeout_ms": 20000,
+    "max_memory_bytes": 536870912,
+    "max_pids": 64
+  }
+}

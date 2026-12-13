@@ -1,0 +1,92 @@
+diff --git a/include/telemetry/ring_buffer.hpp b/include/telemetry/ring_buffer.hpp
+index d70009f..1791c94 100644
+--- a/include/telemetry/ring_buffer.hpp
++++ b/include/telemetry/ring_buffer.hpp
+@@ -1,8 +1,8 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <deque>
+ #include <optional>
+-#include <vector>
+ 
+ #include "telemetry/sample.hpp"
+ 
+@@ -24,10 +24,8 @@ public:
+     void clear() noexcept;
+ 
+ private:
+-    std::vector<TelemetrySample> buffer_;
++    std::deque<TelemetrySample> buffer_;
+     std::size_t capacity_;
+-    std::size_t head_{0};
+-    std::size_t tail_{0};
+ };
+ 
+ }  // namespace telemetry
+diff --git a/src/ring_buffer.cpp b/src/ring_buffer.cpp
+index ab6df64..ce9fa00 100644
+--- a/src/ring_buffer.cpp
++++ b/src/ring_buffer.cpp
+@@ -5,35 +5,28 @@
+ namespace telemetry {
+ 
+ RingBuffer::RingBuffer(std::size_t capacity)
+-    : buffer_(capacity), capacity_(capacity), head_(0), tail_(0) {
++    : buffer_(), capacity_(capacity) {
+     if (capacity == 0) {
+         throw std::invalid_argument("RingBuffer capacity must be greater than zero");
+     }
+ }
+ 
+ bool RingBuffer::try_push(const TelemetrySample& sample) {
+-    if (full()) {
+-        return false;
+-    }
+-    buffer_[tail_] = sample;
+-    tail_ = (tail_ + 1) % capacity_;
++    buffer_.push_back(sample);
+     return true;
+ }
+ 
+ std::optional<TelemetrySample> RingBuffer::try_pop() {
+-    if (empty()) {
++    if (buffer_.empty()) {
+         return std::nullopt;
+     }
+-    TelemetrySample sample = buffer_[head_];
+-    head_ = (head_ + 1) % capacity_;
++    TelemetrySample sample = buffer_.front();
++    buffer_.pop_front();
+     return sample;
+ }
+ 
+ std::size_t RingBuffer::size() const noexcept {
+-    if (tail_ >= head_) {
+-        return tail_ - head_;
+-    }
+-    return capacity_ - head_ + tail_;
++    return buffer_.size();
+ }
+ 
+ std::size_t RingBuffer::capacity() const noexcept {
+@@ -41,16 +34,15 @@ std::size_t RingBuffer::capacity() const noexcept {
+ }
+ 
+ bool RingBuffer::empty() const noexcept {
+-    return head_ == tail_;
++    return buffer_.empty();
+ }
+ 
+ bool RingBuffer::full() const noexcept {
+-    return size() == capacity_;
++    return buffer_.size() >= capacity_;
+ }
+ 
+ void RingBuffer::clear() noexcept {
+-    head_ = 0;
+-    tail_ = 0;
++    buffer_.clear();
+ }
+ 
+ }  // namespace telemetry

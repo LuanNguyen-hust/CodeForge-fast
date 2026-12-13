@@ -1,0 +1,104 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 2,
+    "d3_constraint_tension": 3,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 9,
+    "derived_tier": "MEDIUM",
+    "expert_baseline_minutes": 10,
+    "target_minutes": 30
+  },
+  "competencies": [
+    "crash_consistent_wal_recovery",
+    "binary_framing_and_checksum_verification",
+    "file_descriptor_lifecycle_and_log_compaction"
+  ],
+  "key_files": ["src/log_file.cpp", "src/kv_store.cpp", "src/record.cpp"],
+  "causal_chain": [
+    "Observed symptoms: erased keys resurrect on restart, torn tails poison post-recovery appends, bit-flips load silently, and post-compaction updates vanish after restart.",
+    "Persistence and framing gap: KvStore::erase() mutates only the in-memory map without appending RecordType::DEL tombstones (and replay ignores DEL), while WalLogFile::replay() reads frames without verifying IEEE CRC-32 checksums, validating RecordType, or truncating trailing torn/corrupted bytes back to the last valid offset.",
+    "File-descriptor lifecycle hazard: WalLogFile retains a persistent append std::ofstream handle across WalLogFile::rewrite(), so renaming the compacted temporary file over the WAL path leaves subsequent appends writing into the unlinked pre-compaction inode."
+  ],
+  "root_cause": "Three causally coupled WAL durability defects span KvStore and WalLogFile: erase() omits durable DEL tombstones and replay ignores them, replay() skips CRC-32 and frame-type validation and leaves torn or corrupted tail bytes on disk so subsequent appends desynchronize the log, and rewrite() atomically renames over the WAL path while keeping the persistent append stream bound to the unlinked old inode.",
+  "invariants": [
+    {
+      "id": "INV-DURABLE-TOMBSTONES",
+      "description": "Erased keys must persist as durable tombstones across restarts, allow clean re-insertion, and return false without corrupting the log when erasing missing keys.",
+      "verified_by_tests": ["DeletedKeysStayDeletedAcrossRestartAndRePut"]
+    },
+    {
+      "id": "INV-TORN-TAIL-TRUNCATION",
+      "description": "Incomplete trailing header or payload frames from mid-write crashes must halt replay, report exact truncated_bytes without flagging checksum corruption, and repair the WAL to the last valid offset so subsequent writes persist across future restarts.",
+      "verified_by_tests": ["TornTailCrashTruncatesAndAllowsSubsequentDurableWrites"]
+    },
+    {
+      "id": "INV-CHECKSUM-PREFIX-RECOVERY",
+      "description": "Bit-flips in frame payloads, stored CRC-32 headers, or record types must immediately stop prefix replay without applying the corrupted frame or any later records, set corruption_detected and truncated_bytes, and repair the log on disk.",
+      "verified_by_tests": ["BitFlipCorruptionStopsPrefixReplayAndDoesNotApplyCorruptedOrLaterRecords"]
+    },
+    {
+      "id": "INV-COMPACTION-DURABILITY",
+      "description": "Compaction must significantly shrink logs bloated by overwrites and deletions, leave no stray temporary files, keep deleted keys absent, and ensure subsequent writes and crash recoveries on the same store instance persist across restarts.",
+      "verified_by_tests": ["CompactionShrinksLogAndPreservesDurableStateWithoutZombies"]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Streaming CRC-32 Prefix Replay + In-Place Truncation + Writer Rebinding",
+      "summary": "Validate RecordType, overflow-safe payload bounds, and IEEE CRC-32 per frame while streaming from std::ifstream, repair invalid tails via std::filesystem::resize_file to the last valid offset, persist/replay RecordType::DEL tombstones, and flush/close the persistent writer stream before atomic compaction rename so subsequent appends open the new inode.",
+      "tradeoffs": "Low O(record size) memory overhead during recovery and preserves persistent append file descriptor performance; relies on in-place ftruncate/resize_file for tail repair.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Buffered FrameDecoder + Copy-on-Write Atomic Prefix Repair + Stateless Appends",
+      "summary": "Decode WAL bytes with an explicit FrameDecoder returning OK/TRUNCATED/CORRUPT statuses and byte offsets, repair torn or corrupted logs by atomically rewriting the valid prefix via temp-file rename, persist/replay DEL tombstones, and open/flush/close append streams per write to eliminate stale unlinked-inode descriptors across compaction.",
+      "tradeoffs": "Completely eliminates persistent-fd/inode desync bugs and makes tail repair crash-atomic via temp-file rename; trades higher recovery RAM usage and per-append open/close syscall overhead.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Skipping IEEE CRC-32 checksum verification during WAL replay and relying solely on frame length bounds",
+      "why_harmful": "Silently accepts bit-flipped keys, values, and headers during startup recovery, propagating data corruption into application state.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "BitFlipCorruptionStopsPrefixReplayAndDoesNotApplyCorruptedOrLaterRecords"
+    },
+    {
+      "pattern": "Stopping in-memory replay on torn or corrupted frames without truncating or rewriting trailing invalid bytes on disk",
+      "why_harmful": "Causes subsequent post-recovery puts and erases to append behind the corrupted tail, losing all post-recovery writes on the next restart.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "TornTailCrashTruncatesAndAllowsSubsequentDurableWrites"
+    },
+    {
+      "pattern": "Disabling log replacement in compact() or re-appending live records to avoid stale append stream handles",
+      "why_harmful": "Causes unbounded WAL disk growth and fails to reclaim space from overwrites and tombstones.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "CompactionShrinksLogAndPreservesDurableStateWithoutZombies"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Trace the lifecycle of the WAL file across two consecutive restarts for each failure mode: after erase(), after a partial write at EOF, after a corrupted byte mid-log, and after compact() followed by a new put().",
+    "tier_2_localization": "Inspect how KvStore records and replays deletions, what WalLogFile::replay() validates and leaves on disk when stopping early, and what file descriptor WalLogFile::append() writes to immediately after WalLogFile::rewrite() renames a temporary file.",
+    "tier_3_mechanism": "Persist and replay RecordType::DEL tombstones; verify RecordType, overflow-safe length bounds, and CRC-32 on every frame while truncating or rewriting the WAL back to the last valid byte offset on tear/corruption; and ensure the append handle is closed before atomic rename (or reopened per write) so post-compaction writes target the new inode."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "std::ofstream::flush() only flushes userspace buffers into the OS page cache. If this WAL must survive sudden kernel panics or power loss across both appends and atomic compaction renames, what POSIX durability primitives are missing and how would you keep write throughput high?",
+      "strong_answer_signals": [
+        "Identifies fsync/fdatasync on the WAL file descriptor after writes and fsync on both the temp file and parent directory after rename",
+        "Discusses batching or group commit (coalescing concurrent writers into one fsync) to amortize disk sync latency"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate chose in-place resize_file vs copy-on-write rewrite for crash recovery",
+      "question": "Compare truncating a torn or corrupted WAL in place via resize_file versus rewriting the valid prefix via a temporary file and rename when recovery runs on a 20 GB production WAL.",
+      "strong_answer_signals": [
+        "Notes that streaming replay with in-place resize_file uses O(1) extra disk space and O(record size) RAM instead of doubling disk usage and copying 20 GB",
+        "Notes that copy-on-write temp-file swap preserves the original file until rename completes, aiding forensic inspection or crash atomicity for small segments, and suggests segmented WAL files to bound both recovery and compaction cost"
+      ]
+    }
+  ]
+}

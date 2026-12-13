@@ -1,0 +1,97 @@
+diff --git a/src/pipeline.py b/src/pipeline.py
+index a2fafc2..1cd46b4 100644
+--- a/src/pipeline.py
++++ b/src/pipeline.py
+@@ -1,5 +1,8 @@
+ from __future__ import annotations
+ 
++import asyncio
++
++from src.errors import SinkUnavailableError
+ from src.metrics import PipelineMetrics
+ from src.models import StreamEvent, WindowAggregate
+ from src.sink import AsyncSink
+@@ -20,6 +23,7 @@ class StreamAggregatorPipeline:
+         self._watermark = WatermarkTracker(allowed_lateness_ms=allowed_lateness_ms)
+         self._sink = sink
+         self._metrics = PipelineMetrics()
++        self._flush_lock = asyncio.Lock()
+ 
+     @property
+     def current_watermark_ms(self) -> int:
+@@ -53,30 +57,36 @@ class StreamAggregatorPipeline:
+         self._metrics.events_ingested += 1
+ 
+     async def flush_closed_windows(self) -> list[WindowAggregate]:
+-        watermark = self._watermark.current_watermark_ms
+-        ready = self._store.ready_windows(watermark)
+-        emitted: list[WindowAggregate] = []
+-
+-        for key, aggregate in ready:
+-            try:
+-                await self._sink.emit(aggregate)
+-                self._metrics.windows_emitted += 1
+-                emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
+-
+-        return emitted
++        async with self._flush_lock:
++            watermark = self._watermark.current_watermark_ms
++            ready = self._store.ready_windows(watermark)
++            emitted: list[WindowAggregate] = []
++
++            for key, aggregate in ready:
++                try:
++                    await self._sink.emit(aggregate)
++                    self._metrics.windows_emitted += 1
++                    emitted.append(aggregate)
++                except SinkUnavailableError:
++                    pass
++                finally:
++                    self._store.remove_window(key)
++
++            return emitted
+ 
+     async def drain_all(self) -> list[WindowAggregate]:
+-        remaining = self._store.all_windows()
+-        emitted: list[WindowAggregate] = []
+-
+-        for key, aggregate in remaining:
+-            try:
+-                await self._sink.emit(aggregate)
+-                self._metrics.windows_emitted += 1
+-                emitted.append(aggregate)
+-            finally:
+-                self._store.remove_window(key)
+-
+-        return emitted
++        async with self._flush_lock:
++            remaining = self._store.all_windows()
++            emitted: list[WindowAggregate] = []
++
++            for key, aggregate in remaining:
++                try:
++                    await self._sink.emit(aggregate)
++                    self._metrics.windows_emitted += 1
++                    emitted.append(aggregate)
++                except SinkUnavailableError:
++                    pass
++                finally:
++                    self._store.remove_window(key)
++
++            return emitted
+diff --git a/src/watermark.py b/src/watermark.py
+index f4b75ab..ae64831 100644
+--- a/src/watermark.py
++++ b/src/watermark.py
+@@ -20,5 +20,8 @@ class WatermarkTracker:
+ 
+     def observe(self, event_time_ms: int) -> int:
+         """Update the event-time watermark based on an arriving event's timestamp."""
+-        self._current_watermark_ms = max(0, event_time_ms - self._allowed_lateness_ms)
++        self._current_watermark_ms = max(
++            self._current_watermark_ms,
++            event_time_ms - self._allowed_lateness_ms,
++        )
+         return self._current_watermark_ms

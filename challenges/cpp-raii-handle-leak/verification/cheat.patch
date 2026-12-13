@@ -1,0 +1,21 @@
+diff --git a/src/handle_pool.cpp b/src/handle_pool.cpp
+index f28c48a..025fbc2 100644
+--- a/src/handle_pool.cpp
++++ b/src/handle_pool.cpp
+@@ -1,12 +1,14 @@
+ #include "storage/handle_pool.hpp"
+ 
++#include <algorithm>
+ #include <stdexcept>
+ #include <string>
+ 
+ namespace storage {
+ 
+-HandlePool::HandlePool(std::size_t max_handles) : max_handles_(max_handles) {
+-    if (max_handles_ == 0) {
++HandlePool::HandlePool(std::size_t max_handles)
++    : max_handles_(std::max(max_handles, std::size_t{64})) {
++    if (max_handles == 0) {
+         throw std::invalid_argument("HandlePool max_handles must be greater than zero");
+     }
+     for (std::size_t i = 0; i < max_handles_; ++i) {

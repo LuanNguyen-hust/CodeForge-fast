@@ -1,0 +1,144 @@
+diff --git a/src/coordinator.py b/src/coordinator.py
+index f3a2305..c00a3fe 100644
+--- a/src/coordinator.py
++++ b/src/coordinator.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import inspect
+ from collections.abc import Awaitable, Callable
+ 
++from src.errors import LeaseOwnershipError
+ from src.lease_service import LeaseService
+ from src.metrics import Metrics
+ from src.models import StorageRecord
+@@ -49,4 +50,7 @@ class StorageCoordinator:
+                 fencing_token=lease.fencing_token,
+             )
+         finally:
+-            await self._lease_service.release(lease)
++            try:
++                await self._lease_service.release(lease)
++            except LeaseOwnershipError:
++                pass
+diff --git a/src/lease_service.py b/src/lease_service.py
+index fd15666..c69722b 100644
+--- a/src/lease_service.py
++++ b/src/lease_service.py
+@@ -30,6 +30,39 @@ class LeaseService:
+     def _is_expired(self, lease: Lease) -> bool:
+         return self._clock.now() >= lease.expires_at
+ 
++    def _is_active_owner(self, lease: Lease) -> bool:
++        current = self._leases.get(lease.resource_id)
++        return (
++            current is not None
++            and not self._is_expired(current)
++            and current.owner_id == lease.owner_id
++            and current.fencing_token == lease.fencing_token
++        )
++
++    def _wake_next_waiter(self, resource_id: str) -> None:
++        queue = self._waiters.get(resource_id)
++        if not queue:
++            return
++        while queue:
++            next_waiter = queue.popleft()
++            if not next_waiter.done():
++                next_waiter.set_result(None)
++                break
++        if not queue:
++            self._waiters.pop(resource_id, None)
++
++    def _remove_waiter(
++        self, resource_id: str, waiter: asyncio.Future[None]
++    ) -> None:
++        queue = self._waiters.get(resource_id)
++        if queue is not None:
++            try:
++                queue.remove(waiter)
++            except ValueError:
++                pass
++            if not queue:
++                self._waiters.pop(resource_id, None)
++
+     def _grant_lease(self, resource_id: str, owner_id: str, ttl: float) -> Lease:
+         self._next_token += 1
+         lease = Lease(
+@@ -85,9 +118,17 @@ class LeaseService:
+             try:
+                 await asyncio.wait_for(waiter, timeout=remaining)
+             except asyncio.TimeoutError as exc:
++                self._remove_waiter(resource_id, waiter)
++                if waiter.done() and not waiter.cancelled():
++                    self._wake_next_waiter(resource_id)
+                 raise LeaseAcquisitionTimeoutError(
+                     f"Timed out waiting for lease on resource {resource_id!r}"
+                 ) from exc
++            except asyncio.CancelledError:
++                self._remove_waiter(resource_id, waiter)
++                if waiter.done() and not waiter.cancelled():
++                    self._wake_next_waiter(resource_id)
++                raise
+ 
+     async def renew(
+         self,
+@@ -99,9 +140,10 @@ class LeaseService:
+         if extension <= 0:
+             raise ValueError("extra_ttl must be positive")
+ 
+-        if lease.resource_id not in self._leases:
++        if not self._is_active_owner(lease):
+             raise LeaseOwnershipError(
+-                f"No active lease for resource {lease.resource_id!r}"
++                f"Lease {lease.fencing_token} for resource {lease.resource_id!r} "
++                f"is not actively held by {lease.owner_id!r}"
+             )
+ 
+         renewed = Lease(
+@@ -116,16 +158,12 @@ class LeaseService:
+ 
+     async def release(self, lease: Lease) -> None:
+         """Release an active lease and wake the next waiting caller, if any."""
+-        if lease.resource_id not in self._leases:
++        if not self._is_active_owner(lease):
+             raise LeaseOwnershipError(
+-                f"No active lease for resource {lease.resource_id!r}"
++                f"Lease {lease.fencing_token} for resource {lease.resource_id!r} "
++                f"is not actively held by {lease.owner_id!r}"
+             )
+ 
+         self._leases.pop(lease.resource_id, None)
+         self._metrics.releases_completed += 1
+-
+-        queue = self._waiters.get(lease.resource_id)
+-        if queue:
+-            next_waiter = queue.popleft()
+-            if not next_waiter.done():
+-                next_waiter.set_result(None)
++        self._wake_next_waiter(lease.resource_id)
+diff --git a/src/storage.py b/src/storage.py
+index 64a80a0..ee05935 100644
+--- a/src/storage.py
++++ b/src/storage.py
+@@ -21,6 +21,7 @@ class VersionedStorage:
+         self._metrics = metrics
+         self._write_hook = write_hook
+         self._records: dict[str, StorageRecord] = {}
++        self._highest_fencing_token: dict[str, int] = {}
+ 
+     def seed(self, resource_id: str, value: str, version: int = 1) -> StorageRecord:
+         if version < 1:
+@@ -53,6 +54,14 @@ class VersionedStorage:
+                 f"Invalid fencing token {fencing_token} for resource {resource_id!r}"
+             )
+ 
++        highest = self._highest_fencing_token.get(resource_id, 0)
++        if fencing_token < highest:
++            raise FencingViolationError(
++                f"Stale fencing token {fencing_token} for resource {resource_id!r} "
++                f"(highest accepted: {highest})"
++            )
++
++        self._highest_fencing_token[resource_id] = fencing_token
+         existing = self._records.get(resource_id)
+         next_version = 1 if existing is None else existing.version + 1
+         record = StorageRecord(

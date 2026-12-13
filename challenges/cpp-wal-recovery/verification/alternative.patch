@@ -1,0 +1,256 @@
+diff --git a/src/kv_store.cpp b/src/kv_store.cpp
+index 8d228be..2c1f0dd 100644
+--- a/src/kv_store.cpp
++++ b/src/kv_store.cpp
+@@ -6,8 +6,13 @@ namespace wal {
+ 
+ KvStore::KvStore(std::filesystem::path wal_path) : log_(std::move(wal_path)) {
+     recovery_stats_ = log_.replay([this](const WalRecord& rec) {
+-        if (rec.type == RecordType::PUT) {
+-            entries_[rec.key] = rec.value;
++        switch (rec.type) {
++            case RecordType::PUT:
++                entries_[rec.key] = rec.value;
++                break;
++            case RecordType::DEL:
++                entries_.erase(rec.key);
++                break;
+         }
+     });
+ }
+@@ -21,7 +26,14 @@ bool KvStore::put(const std::string& key, const std::string& value) {
+ }
+ 
+ bool KvStore::erase(const std::string& key) {
+-    return entries_.erase(key) > 0;
++    if (!entries_.contains(key)) {
++        return false;
++    }
++    if (!log_.append(WalRecord{RecordType::DEL, key, ""})) {
++        return false;
++    }
++    entries_.erase(key);
++    return true;
+ }
+ 
+ std::optional<std::string> KvStore::get(const std::string& key) const {
+diff --git a/src/log_file.cpp b/src/log_file.cpp
+index 435fc0e..ac93d0a 100644
+--- a/src/log_file.cpp
++++ b/src/log_file.cpp
+@@ -1,35 +1,104 @@
+ #include "wal/log_file.hpp"
+ 
++#include <cstdint>
+ #include <fstream>
++#include <iterator>
+ #include <system_error>
++#include <vector>
+ 
++#include "wal/checksum.hpp"
+ #include "wal/record.hpp"
+ 
+ namespace wal {
+ 
++namespace {
++
++enum class FrameStatus {
++    OK,
++    TRUNCATED,
++    CORRUPT,
++};
++
++struct DecodedFrame {
++    FrameStatus status{FrameStatus::TRUNCATED};
++    WalRecord record{};
++    std::size_t next_offset{0};
++};
++
++class FrameDecoder {
++public:
++    explicit FrameDecoder(const std::vector<uint8_t>& buffer) : buffer_(buffer) {}
++
++    DecodedFrame decode_at(std::size_t offset) const {
++        const std::size_t remaining = buffer_.size() - offset;
++        if (remaining < kFrameHeaderSize) {
++            return DecodedFrame{FrameStatus::TRUNCATED, {}, offset};
++        }
++
++        const uint8_t* ptr = buffer_.data() + offset;
++        const uint32_t stored_crc = read_u32_le(ptr);
++        const uint8_t raw_type = ptr[4];
++        if (raw_type != static_cast<uint8_t>(RecordType::PUT) &&
++            raw_type != static_cast<uint8_t>(RecordType::DEL)) {
++            return DecodedFrame{FrameStatus::CORRUPT, {}, offset};
++        }
++
++        const uint32_t key_len = read_u32_le(ptr + 5);
++        const uint32_t val_len = read_u32_le(ptr + 9);
++        const uint64_t payload_len =
++            static_cast<uint64_t>(key_len) + static_cast<uint64_t>(val_len);
++        const uint64_t available_payload =
++            static_cast<uint64_t>(remaining - kFrameHeaderSize);
++        if (payload_len > available_payload) {
++            return DecodedFrame{FrameStatus::TRUNCATED, {}, offset};
++        }
++
++        const std::size_t frame_len = kFrameHeaderSize + static_cast<std::size_t>(payload_len);
++        const uint32_t actual_crc = crc32(ptr + 4, frame_len - 4);
++        if (actual_crc != stored_crc) {
++            return DecodedFrame{FrameStatus::CORRUPT, {}, offset};
++        }
++
++        const char* key_ptr = reinterpret_cast<const char*>(ptr + kFrameHeaderSize);
++        const char* val_ptr = key_ptr + key_len;
++        WalRecord rec{
++            static_cast<RecordType>(raw_type),
++            std::string(key_ptr, key_len),
++            std::string(val_ptr, val_len),
++        };
++        return DecodedFrame{FrameStatus::OK, std::move(rec), offset + frame_len};
++    }
++
++private:
++    const std::vector<uint8_t>& buffer_;
++};
++
++}  // namespace
++
+ WalLogFile::WalLogFile(std::filesystem::path path) : path_(std::move(path)) {}
+ 
+ bool WalLogFile::ensure_open() {
+-    if (writer_.is_open()) {
+-        return true;
+-    }
+     if (path_.has_parent_path()) {
+         std::error_code ec;
+         std::filesystem::create_directories(path_.parent_path(), ec);
+     }
+-    writer_.open(path_, std::ios::binary | std::ios::app);
+-    return writer_.is_open();
++    return true;
+ }
+ 
+ bool WalLogFile::append(const WalRecord& record) {
+     if (!ensure_open()) {
+         return false;
+     }
++    // Stateless per-write open/flush/close avoids stale descriptors after atomic renames.
++    std::ofstream out(path_, std::ios::binary | std::ios::app);
++    if (!out.is_open()) {
++        return false;
++    }
+     const auto frame = encode_record(record);
+-    writer_.write(reinterpret_cast<const char*>(frame.data()),
+-                  static_cast<std::streamsize>(frame.size()));
+-    writer_.flush();
+-    return writer_.good();
++    out.write(reinterpret_cast<const char*>(frame.data()),
++              static_cast<std::streamsize>(frame.size()));
++    out.flush();
++    return out.good();
+ }
+ 
+ RecoveryStats WalLogFile::replay(const std::function<void(const WalRecord&)>& visitor) {
+@@ -43,46 +112,49 @@ RecoveryStats WalLogFile::replay(const std::function<void(const WalRecord&)>& vi
+         return stats;
+     }
+ 
+-    while (true) {
+-        uint8_t header[kFrameHeaderSize]{};
+-        in.read(reinterpret_cast<char*>(header), static_cast<std::streamsize>(kFrameHeaderSize));
+-        if (in.gcount() < static_cast<std::streamsize>(kFrameHeaderSize)) {
+-            break;
+-        }
++    const std::size_t total_size = file_size();
++    std::vector<uint8_t> raw_bytes(total_size);
++    if (total_size > 0) {
++        in.read(reinterpret_cast<char*>(raw_bytes.data()),
++                static_cast<std::streamsize>(total_size));
++        raw_bytes.resize(static_cast<std::size_t>(in.gcount()));
++    }
++    in.close();
+ 
+-        const auto type = static_cast<RecordType>(header[4]);
+-        const uint32_t key_len = read_u32_le(header + 5);
+-        const uint32_t val_len = read_u32_le(header + 9);
+-
+-        std::string key(key_len, '\0');
+-        std::string value(val_len, '\0');
+-        if (key_len > 0) {
+-            in.read(key.data(), static_cast<std::streamsize>(key_len));
+-            if (in.gcount() < static_cast<std::streamsize>(key_len)) {
+-                break;
+-            }
+-        }
+-        if (val_len > 0) {
+-            in.read(value.data(), static_cast<std::streamsize>(val_len));
+-            if (in.gcount() < static_cast<std::streamsize>(val_len)) {
+-                break;
+-            }
+-        }
++    FrameDecoder decoder(raw_bytes);
++    std::vector<WalRecord> valid_prefix;
++    std::size_t offset = 0;
+ 
+-        visitor(WalRecord{type, std::move(key), std::move(value)});
++    while (offset < raw_bytes.size()) {
++        DecodedFrame decoded = decoder.decode_at(offset);
++        if (decoded.status != FrameStatus::OK) {
++            stats.truncated_bytes = raw_bytes.size() - offset;
++            stats.corruption_detected = (decoded.status == FrameStatus::CORRUPT);
++            break;
++        }
++        visitor(decoded.record);
++        valid_prefix.push_back(std::move(decoded.record));
++        offset = decoded.next_offset;
+         ++stats.records_replayed;
+     }
+ 
++    if (offset < raw_bytes.size()) {
++        // Atomically rewrite the log to only the validated contiguous prefix.
++        rewrite(valid_prefix);
++    }
++
+     return stats;
+ }
+ 
+ bool WalLogFile::rewrite(const std::vector<WalRecord>& records) {
+-    if (path_.has_parent_path()) {
+-        std::error_code ec;
+-        std::filesystem::create_directories(path_.parent_path(), ec);
++    if (!ensure_open()) {
++        return false;
++    }
++    if (writer_.is_open()) {
++        writer_.close();
+     }
+ 
+-    const auto tmp_path = std::filesystem::path(path_.string() + ".tmp");
++    const auto tmp_path = std::filesystem::path(path_.string() + ".swap.tmp");
+     {
+         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+         if (!out.is_open()) {
+@@ -95,13 +167,21 @@ bool WalLogFile::rewrite(const std::vector<WalRecord>& records) {
+         }
+         out.flush();
+         if (!out.good()) {
++            out.close();
++            std::error_code rm_ec;
++            std::filesystem::remove(tmp_path, rm_ec);
+             return false;
+         }
+     }
+ 
+     std::error_code ec;
+     std::filesystem::rename(tmp_path, path_, ec);
+-    return !ec;
++    if (ec) {
++        std::error_code rm_ec;
++        std::filesystem::remove(tmp_path, rm_ec);
++        return false;
++    }
++    return true;
+ }
+ 
+ std::size_t WalLogFile::file_size() const {

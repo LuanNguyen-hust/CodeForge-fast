@@ -1,0 +1,172 @@
+diff --git a/src/idempotency_store.py b/src/idempotency_store.py
+index 6961404..e999a66 100644
+--- a/src/idempotency_store.py
++++ b/src/idempotency_store.py
+@@ -4,6 +4,7 @@ from dataclasses import dataclass
+ from typing import Dict, Optional
+ 
+ from src.clock import Clock
++from src.errors import PayloadConflictError
+ from src.models import DeliveryResult, IdempotencyRecord, IdempotencyStatus
+ 
+ 
+@@ -41,6 +42,10 @@ class IdempotencyStore:
+     ) -> ClaimOutcome:
+         existing = self._evict_if_expired(key)
+         if existing is not None:
++            if existing.fingerprint != fingerprint:
++                raise PayloadConflictError(
++                    f"Idempotency key '{key}' payload conflict"
++                )
+             if existing.status in (IdempotencyStatus.COMPLETED, IdempotencyStatus.FAILED):
+                 return ClaimOutcome(acquired=False, existing_record=existing)
+ 
+diff --git a/src/processor.py b/src/processor.py
+index ce55811..c921ec3 100644
+--- a/src/processor.py
++++ b/src/processor.py
+@@ -1,7 +1,9 @@
+ from __future__ import annotations
+ 
++import asyncio
+ import hashlib
+ import json
++from typing import Dict
+ 
+ from src.errors import PermanentDeclineError, TransientGatewayError
+ from src.gateway import PaymentGateway
+@@ -42,62 +44,88 @@ class WebhookProcessor:
+         self._gateway = gateway
+         self._retry_policy = retry_policy or RetryPolicy()
+         self._ttl_seconds = idempotency_ttl_seconds
++        self._key_locks: Dict[str, asyncio.Lock] = {}
++
++    def _lock_for(self, key: str) -> asyncio.Lock:
++        lock = self._key_locks.get(key)
++        if lock is None:
++            lock = asyncio.Lock()
++            self._key_locks[key] = lock
++        return lock
+ 
+     async def process(self, event: WebhookEvent) -> DeliveryResult:
+         self._verifier.verify(event)
+         fingerprint = compute_payload_fingerprint(event)
+ 
+-        claim = await self._store.begin(
+-            event.idempotency_key,
+-            fingerprint=fingerprint,
+-            ttl_seconds=self._ttl_seconds,
+-        )
+-        if not claim.acquired and claim.existing_record is not None:
+-            existing = claim.existing_record
+-            if existing.result is not None:
++        async with self._lock_for(event.idempotency_key):
++            claim = await self._store.begin(
++                event.idempotency_key,
++                fingerprint=fingerprint,
++                ttl_seconds=self._ttl_seconds,
++            )
++            if not claim.acquired and claim.existing_record is not None:
++                existing = claim.existing_record
++                if existing.result is not None:
++                    return DeliveryResult(
++                        idempotency_key=existing.result.idempotency_key,
++                        status=existing.result.status,
++                        charge_id=existing.result.charge_id,
++                        error_reason=existing.result.error_reason,
++                        replayed=True,
++                    )
+                 return DeliveryResult(
+-                    idempotency_key=existing.result.idempotency_key,
+-                    status=existing.result.status,
+-                    charge_id=existing.result.charge_id,
+-                    error_reason=existing.result.error_reason,
++                    idempotency_key=event.idempotency_key,
++                    status="DECLINED" if existing.status == IdempotencyStatus.FAILED else "CHARGED",
++                    error_reason=existing.error_reason,
+                     replayed=True,
+                 )
+-            return DeliveryResult(
+-                idempotency_key=event.idempotency_key,
+-                status="DECLINED" if existing.status == IdempotencyStatus.FAILED else "CHARGED",
+-                error_reason=existing.error_reason,
+-                replayed=True,
+-            )
+ 
+-        self._ledger.record_debit(
+-            event.account_id,
+-            event.amount_cents,
+-            reference=event.idempotency_key,
+-        )
+-
+-        try:
+-            charge_id = await self._gateway.charge(
+-                idempotency_key=event.idempotency_key,
+-                account_id=event.account_id,
+-                amount_cents=event.amount_cents,
+-                currency=event.currency,
+-            )
+-        except (TransientGatewayError, PermanentDeclineError) as exc:
+-            await self._store.mark_failed(event.idempotency_key, str(exc))
+-            if self._retry_policy.is_retryable(exc):
++            debited = False
++            try:
++                self._ledger.record_debit(
++                    event.account_id,
++                    event.amount_cents,
++                    reference=event.idempotency_key,
++                )
++                debited = True
++                charge_id = await self._gateway.charge(
++                    idempotency_key=event.idempotency_key,
++                    account_id=event.account_id,
++                    amount_cents=event.amount_cents,
++                    currency=event.currency,
++                )
++            except (TransientGatewayError, PermanentDeclineError) as exc:
++                if debited:
++                    self._ledger.credit(
++                        event.account_id,
++                        event.amount_cents,
++                        reference=f"reversal:{event.idempotency_key}",
++                    )
++                if self._retry_policy.is_retryable(exc):
++                    await self._store.release(event.idempotency_key)
++                    raise
++                await self._store.mark_failed(event.idempotency_key, str(exc))
++                return DeliveryResult(
++                    idempotency_key=event.idempotency_key,
++                    status="DECLINED",
++                    error_reason=str(exc),
++                    replayed=False,
++                )
++            except BaseException:
++                if debited:
++                    self._ledger.credit(
++                        event.account_id,
++                        event.amount_cents,
++                        reference=f"reversal:{event.idempotency_key}",
++                    )
++                await self._store.release(event.idempotency_key)
+                 raise
+-            return DeliveryResult(
++
++            result = DeliveryResult(
+                 idempotency_key=event.idempotency_key,
+-                status="DECLINED",
+-                error_reason=str(exc),
++                status="CHARGED",
++                charge_id=charge_id,
+                 replayed=False,
+             )
+-
+-        result = DeliveryResult(
+-            idempotency_key=event.idempotency_key,
+-            status="CHARGED",
+-            charge_id=charge_id,
+-            replayed=False,
+-        )
+-        await self._store.mark_completed(event.idempotency_key, result)
+-        return result
++            await self._store.mark_completed(event.idempotency_key, result)
++            return result

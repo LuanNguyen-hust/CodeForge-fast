@@ -1,0 +1,72 @@
+diff --git a/src/cursor.py b/src/cursor.py
+index 4840e97..cfc6fd5 100644
+--- a/src/cursor.py
++++ b/src/cursor.py
+@@ -9,14 +9,14 @@ class InvalidCursorError(ValueError):
+     """Raised when a pagination cursor is malformed or corrupted."""
+ 
+ 
+-def encode_cursor(created_at: int) -> str:
+-    """Encode a pagination position as an opaque URL-safe cursor token."""
+-    payload = json.dumps({"ts": created_at}, separators=(",", ":")).encode("utf-8")
++def encode_cursor(offset: int) -> str:
++    """Encode a numeric list offset as an opaque URL-safe cursor token."""
++    payload = json.dumps({"offset": offset}, separators=(",", ":")).encode("utf-8")
+     return base64.urlsafe_b64encode(payload).decode("ascii")
+ 
+ 
+ def decode_cursor(token: str) -> int:
+-    """Decode a pagination cursor token into a timestamp boundary."""
++    """Decode a pagination cursor token into a non-negative integer offset."""
+     if not isinstance(token, str) or not token:
+         raise InvalidCursorError("Cursor must be a non-empty string")
+ 
+@@ -31,8 +31,8 @@ def decode_cursor(token: str) -> int:
+     if not isinstance(data, dict):
+         raise InvalidCursorError("Cursor payload must be a JSON object")
+ 
+-    ts = data.get("ts")
+-    if isinstance(ts, bool) or not isinstance(ts, int):
+-        raise InvalidCursorError("Cursor payload must contain an integer timestamp")
++    offset = data.get("offset")
++    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
++        raise InvalidCursorError("Cursor payload must contain a non-negative integer offset")
+ 
+-    return ts
++    return offset
+diff --git a/src/paginator.py b/src/paginator.py
+index 4a03a5b..3fa92ac 100644
+--- a/src/paginator.py
++++ b/src/paginator.py
+@@ -16,11 +16,11 @@ class AuditFeedService:
+         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+             raise ValueError("limit must be a positive integer")
+ 
+-        after_ts = decode_cursor(cursor) if cursor is not None else None
+-        fetched = self._store.fetch_after(after_ts=after_ts, limit=limit + 1)
++        offset = decode_cursor(cursor) if cursor is not None else 0
++        fetched = self._store.fetch_after(offset=offset, limit=limit + 1)
+ 
+         has_more = len(fetched) > limit
+         items = fetched[:limit]
+-        next_cursor = encode_cursor(items[-1].created_at) if has_more else None
++        next_cursor = encode_cursor(offset + len(items)) if has_more else None
+ 
+         return PageResult(items=items, next_cursor=next_cursor, has_more=has_more)
+diff --git a/src/store.py b/src/store.py
+index 65bb6d9..a5b3577 100644
+--- a/src/store.py
++++ b/src/store.py
+@@ -17,9 +17,7 @@ class EventStore:
+         """Return all stored events sorted ascending by (created_at, event_id)."""
+         return sorted(self._events, key=lambda event: (event.created_at, event.event_id))
+ 
+-    def fetch_after(self, after_ts: int | None, limit: int) -> list[AuditEvent]:
+-        """Return up to `limit` events with `created_at` strictly after `after_ts`."""
++    def fetch_after(self, offset: int, limit: int) -> list[AuditEvent]:
++        """Return up to `limit` events starting at numeric list `offset`."""
+         ordered = self.sorted_events()
+-        if after_ts is not None:
+-            ordered = [event for event in ordered if event.created_at > after_ts]
+-        return ordered[:limit]
++        return ordered[offset : offset + limit]

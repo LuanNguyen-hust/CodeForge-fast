@@ -1,0 +1,32 @@
+{
+  "slug": "py-idempotent-webhook",
+  "title": "Fix Duplicate Charges and Retry Corruption in Payment Webhook Service",
+  "language": "python",
+  "difficulty": "MEDIUM",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 30,
+    "symptomPreview": "Upstream payment timeouts leave accounts debited and block webhook retries, while concurrent duplicate deliveries double-charge customers.",
+    "summary": "The payment webhook service verifies signed provider events, tracks delivery idempotency, updates customer account ledgers, and invokes the upstream payment gateway. Sequential happy-path deliveries pass, but production incidents under upstream timeouts, permanent card declines, conflicting key reuse, and burst duplicate deliveries violate financial and idempotency invariants.",
+    "observedSymptoms": [
+      "After a temporary 503 upstream gateway failure, subsequent provider retries with the same idempotency key return a decline instead of charging, and customer balances remain reduced.",
+      "When the upstream gateway rejects a payment with a permanent card decline, customer balances still decrease even though no charge succeeded.",
+      "Reusing an active idempotency key with altered payment amounts silently returns the original receipt instead of rejecting the conflict.",
+      "Simultaneous burst deliveries of the same webhook result in multiple upstream gateway charges and duplicate ledger debits."
+    ],
+    "constraints": [
+      "Preserve WebhookProcessor.process(event) -> DeliveryResult and public method signatures on AccountLedger and IdempotencyStore.",
+      "Transient upstream failures (TransientGatewayError) must propagate to the caller and leave both the ledger balance and idempotency key clean so automatic provider retries succeed.",
+      "Permanent declines (PermanentDeclineError) must return a DECLINED DeliveryResult without debiting the ledger and remain cached for the idempotency TTL so subsequent retries replay the declined result without re-hitting the gateway.",
+      "Concurrent duplicate deliveries with the same idempotency_key and matching payload must coalesce so the gateway is charged once and all concurrent callers receive the same DeliveryResult (replayed=False for the executing call, replayed=True for coalesced/replayed callers).",
+      "Reusing an active idempotency_key with a different account, amount, or currency must raise PayloadConflictError without charging the gateway or mutating the ledger.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

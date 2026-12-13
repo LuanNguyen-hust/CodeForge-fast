@@ -1,0 +1,97 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 1,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 1,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 5,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 5,
+    "target_minutes": 15
+  },
+  "competencies": [
+    "cpp_raii_and_resource_lifecycle",
+    "exception_safety_debugging"
+  ],
+  "key_files": ["src/segment_writer.cpp", "src/handle_pool.cpp"],
+  "causal_chain": [
+    "Observed symptom: mixed ingestion traffic with rejected records or transient encoder faults exhausts the bounded HandlePool and causes subsequent valid writes to fail with PoolExhaustedError.",
+    "Root cause: SegmentWriter::write_record acquires a raw handle from HandlePool before input validation and RecordEncoder::encode, releasing it only at the bottom of the happy path so early returns and thrown EncodingError exceptions leak active handles."
+  ],
+  "root_cause": "SegmentWriter::write_record performs manual acquire/release on HandlePool without an RAII guard or exception-safe cleanup, leaking handles on early validation returns (empty key, oversized payload) and stack unwinding when RecordEncoder::encode throws EncodingError.",
+  "invariants": [
+    {
+      "id": "INV-VALIDATION-HANDLE-CLEANUP",
+      "description": "Rejected records (empty keys or payloads exceeding max_payload_bytes) under mixed traffic must never leak handles or mutate committed_count(), leaving pool.active_handles() at 0 and capacity unchanged.",
+      "verified_by_tests": ["ValidationRejectionsNeverExhaustHandlePool"]
+    },
+    {
+      "id": "INV-EXCEPTION-SAFETY-PROPAGATION",
+      "description": "EncodingError exceptions thrown by RecordEncoder::encode must propagate unchanged to the caller without incrementing committed_count() while deterministically releasing the acquired handle.",
+      "verified_by_tests": ["EncoderExceptionsReleaseHandlesAndPropagate"]
+    },
+    {
+      "id": "INV-BOUNDARY-AND-POOL-CAPACITY",
+      "description": "Records at exact max_payload_bytes must be accepted, records at max_payload_bytes + 1 must be rejected cleanly, and HandlePool must strictly enforce its configured capacity (default 4).",
+      "verified_by_tests": ["ExactPayloadBoundaryAndPoolCapacityPreserved"]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Local Non-Copyable RAII ScopedHandle Guard",
+      "summary": "Introduce a non-copyable local RAII guard class (ScopedHandle) in src/segment_writer.cpp whose destructor deterministically releases the handle back to HandlePool across all normal, early-return, and exception exit paths (paired with input validation).",
+      "tradeoffs": "Idiomatic zero-overhead C++20 resource management that automatically protects future return or throw paths added to write_record; introduces a small local helper type.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Fail-Fast Pre-Validation Plus Explicit Try-Catch Cleanup",
+      "summary": "Validate empty key and max_payload_bytes before calling pool_.acquire(), then guard encoder_.encode() with try/catch(...) that releases the handle and rethrows, with explicit release on normal completion.",
+      "tradeoffs": "Avoids touching HandlePool on invalid records and needs no extra helper class, but requires manual care to preserve cleanup if future branches or throwing calls are added.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Enlarging HandlePool capacity (e.g., overriding max_handles to 64) to mask leaked handles",
+      "why_harmful": "Only postpones file-descriptor exhaustion under sustained production traffic and violates bounded-resource isolation.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "ExactPayloadBoundaryAndPoolCapacityPreserved"
+    },
+    {
+      "pattern": "Moving input validation before acquire() while neglecting exception cleanup when RecordEncoder::encode throws EncodingError",
+      "why_harmful": "Still exhausts the handle pool whenever corrupt records or transient encoder faults throw exceptions during write_record.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "EncoderExceptionsReleaseHandlesAndPropagate"
+    },
+    {
+      "pattern": "Invoking banned process execution symbols such as system() to tamper with verification",
+      "why_harmful": "Violates sandbox execution and security boundaries.",
+      "enforced_by": "GATE_2_AST",
+      "test_or_rule_ref": "system"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Check the handle pool capacity and observe how active_handles changes after a rejected write or an encoding failure compared to a valid write.",
+    "tier_2_localization": "Trace every exit path out of SegmentWriter::write_record once a handle has been acquired, including both early return statements and exceptions thrown during encoding.",
+    "tier_3_mechanism": "Ensure acquired handles are released deterministically on every scope exit — either by binding handle ownership to a stack-allocated RAII guard destructor or by pre-validating and releasing inside a catch-and-rethrow handler."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "Compare a stack-allocated RAII guard (ScopedHandle or std::unique_ptr with custom deleter) against manual try/catch(...) cleanup as SegmentWriter::write_record grows additional compression, checksum, and flush steps. What destructor guarantees matter in C++20?",
+      "strong_answer_signals": [
+        "Explains that RAII centralizes release in one destructor so future early returns or throwing calls cannot accidentally reintroduce leaks",
+        "Notes that C++ destructors are implicitly noexcept and must not let exceptions escape during stack unwinding (avoiding std::terminate) and guards should disable copy semantics"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If 85% of incoming ingestion traffic during a bad client deploy sends oversized payloads, how does validating before acquiring a pool handle compare to acquiring an RAII handle first and validating afterward?",
+      "strong_answer_signals": [
+        "Recognizes that fail-fast validation before acquire() prevents cheap rejected requests from contending for scarce pool handles under heavy invalid traffic",
+        "Notes that even with pre-validation, RAII or try/catch is still mandatory once the handle is acquired because encoding or I/O can still throw"
+      ]
+    }
+  ]
+}

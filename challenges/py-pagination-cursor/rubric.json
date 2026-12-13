@@ -1,0 +1,104 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 1,
+    "d3_constraint_tension": 1,
+    "d4_solution_openness": 1,
+    "total_difficulty_score": 5,
+    "derived_tier": "EASY",
+    "expert_baseline_minutes": 5,
+    "target_minutes": 15
+  },
+  "competencies": [
+    "keyset_pagination_correctness",
+    "boundary_invariant_debugging"
+  ],
+  "key_files": ["src/cursor.py", "src/store.py", "src/paginator.py"],
+  "causal_chain": [
+    "Observed symptom: walking paginated audit feed exports omits persisted records whenever burst events share the same created_at millisecond across a page boundary.",
+    "Cross-module defect: src/cursor.py encodes only created_at and src/store.py filters strictly by event.created_at > after_ts, so any remaining events at the boundary timestamp are silently excluded from subsequent pages despite deterministic (created_at, event_id) sorting."
+  ],
+  "root_cause": "Pagination cursors encode only the non-unique created_at timestamp instead of the full deterministic sort key (created_at, event_id), causing strict timestamp filtering (event.created_at > after_ts) to drop same-timestamp events across page boundaries.",
+  "invariants": [
+    {
+      "id": "INV-COMPOSITE-KEYSET",
+      "description": "Walking all pages must yield every persisted event exactly once in ascending (created_at, event_id) order with exact has_more and next_cursor termination, even when burst events share identical timestamps across page boundaries or match exact multiples of limit.",
+      "verified_by_tests": [
+        "test_same_timestamp_burst_across_page_boundary_never_drops_or_duplicates",
+        "test_all_identical_timestamps_and_exact_multiple_page_boundaries"
+      ]
+    },
+    {
+      "id": "INV-BACKFILL-STABILITY",
+      "description": "Inserting historical backfill events before the current cursor position between page fetches must not shift subsequent pages or repeat items already returned on earlier pages.",
+      "verified_by_tests": [
+        "test_backfill_insert_before_cursor_does_not_shift_or_duplicate_pages"
+      ]
+    },
+    {
+      "id": "INV-LIMIT-AND-VALIDATION",
+      "description": "Each page must strictly respect limit (including limit=1), reject limit <= 0 with ValueError, and reject malformed cursors with InvalidCursorError without mutating store state.",
+      "verified_by_tests": [
+        "test_limit_enforced_and_invalid_inputs_rejected"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Composite Keyset Cursor with Store Tuple Filtering",
+      "summary": "Encode both created_at and event_id in the opaque JSON cursor in src/cursor.py, compare (event.created_at, event.event_id) > (after_ts, after_id) in src/store.py, and fetch limit + 1 records in src/paginator.py to compute exact has_more and next_cursor.",
+      "tradeoffs": "Directly mirrors SQL tuple comparison (created_at, event_id) > ($1, $2) backed by a composite B-tree index; requires coordinating changes across cursor, store, and paginator modules.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Service-Layer Delimited Composite Token with Binary Search Positioning",
+      "summary": "Keep EventStore.sorted_events() untouched and implement an opaque versioned composite token plus bisect_right positioning on (created_at, event_id) keys inside src/paginator.py.",
+      "tradeoffs": "Localizes the fix to the service layer with O(log N) boundary lookup on sorted snapshots; in a database-backed system, moving the filter into the storage query is still preferred to avoid loading full datasets.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Replacing keyset cursors with a numeric list offset cursor",
+      "why_harmful": "Offset pagination drifts whenever earlier historical rows are backfilled or deleted between page requests, causing duplicate or skipped audit records and O(offset) database scan cost.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_backfill_insert_before_cursor_does_not_shift_or_duplicate_pages"
+    },
+    {
+      "pattern": "Changing strict timestamp filtering (>) to inclusive (>=) without an event_id tie-breaker",
+      "why_harmful": "Re-emits boundary events as duplicates on subsequent pages and loops indefinitely whenever an entire page shares a single timestamp.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_same_timestamp_burst_across_page_boundary_never_drops_or_duplicates"
+    },
+    {
+      "pattern": "Invoking banned shell or dynamic eval calls to tamper with execution",
+      "why_harmful": "Breaks sandbox security contract.",
+      "enforced_by": "GATE_2_AST",
+      "test_or_rule_ref": "os.system"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Inspect what information is preserved in the cursor returned at the end of a page and compare it against the ordering key used to sort audit events.",
+    "tier_2_localization": "Trace what happens between encoding the last item of page 1 and filtering records for page 2 when the last item of page 1 shares its timestamp with the next item in the store.",
+    "tier_3_mechanism": "A keyset pagination cursor must encode the full unique sort tuple so the boundary comparison advances strictly past the exact last item without relying on mutable list indexes."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If this audit feed were backed by PostgreSQL with 200 million rows, why is composite keyset pagination superior to OFFSET/LIMIT pagination, and what database index would you create to support it efficiently?",
+      "strong_answer_signals": [
+        "Explains that OFFSET scans and discards O(offset) rows per page and drifts under concurrent inserts or backfills",
+        "Proposes a composite B-tree index on (created_at, event_id) supporting tuple comparison (created_at, event_id) > ($ts, $id) with O(log N + limit) seek time"
+      ]
+    },
+    {
+      "trigger_condition": "Candidate changes cursor encoding format",
+      "question": "During a rolling deployment where clients still hold in-flight cursors minted by the previous release, how would you roll out a cursor schema change safely without breaking active exports?",
+      "strong_answer_signals": [
+        "Mentions versioning cursor payloads or supporting backward-compatible decoding alongside strict validation during the rollout window",
+        "Notes HMAC signing or tamper checks if cursors cross untrusted client boundaries while keeping them opaque"
+      ]
+    }
+  ]
+}

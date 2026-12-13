@@ -1,0 +1,33 @@
+{
+  "slug": "py-distributed-lock-fencing",
+  "title": "Fix Stale-Worker Write Overwrites and Lease Handoff Failures in Distributed Storage Coordinator",
+  "language": "python",
+  "difficulty": "HARD",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 45,
+    "symptomPreview": "Workers recovering from long GC pauses silently overwrite newer committed updates and disrupt active locks, while cancelled callers stall queued peers.",
+    "summary": "The distributed storage coordination pipeline combines an exclusive time-bounded lease manager with a versioned storage engine to serialize read-modify-write updates per resource. Sequential updates, basic renewals, and uncontended releases pass smoke tests, but worker pauses past lease expiry and contended caller cancellations trigger silent data regression, overlapping resource access, and hung waiters.",
+    "observedSymptoms": [
+      "When a worker stalls during a long pause (such as a stop-the-world GC pause) past its lease expiration and another worker acquires the resource and commits a newer update, the stalled worker later resumes and silently overwrites storage with an outdated value.",
+      "After a stalled worker finishes or aborts cleanup, a healthy active worker that already took over the resource loses its lock, allowing additional callers to acquire overlapping access to the same resource.",
+      "Late heartbeat renewals from workers whose leases already expired succeed unexpectedly and disrupt the active holder's lease ownership.",
+      "Under contention on a hot resource, when a queued caller is cancelled or times out before acquiring the lease, healthy callers waiting behind it stall until timeout even after the current holder releases the resource."
+    ],
+    "constraints": [
+      "Preserve per-resource mutual exclusion for active non-expired leases while allowing operations on disjoint resource_ids to execute concurrently (do not serialize all resources behind a single global lock).",
+      "Expired leases (clock.now() >= lease.expires_at) must be reclaimable immediately by a new caller with a strictly higher monotonic fencing_token.",
+      "VersionedStorage.write() must enforce monotonic fencing per resource: any write presenting a fencing_token strictly less than the highest token already accepted for that resource_id must raise FencingViolationError without mutating stored data (repeated writes using the same highest token remain permitted).",
+      "LeaseService.renew(lease) and LeaseService.release(lease) on an expired or superseded lease must raise LeaseOwnershipError while leaving any current active holder's lease untouched; StorageCoordinator.update_resource() must safely ignore LeaseOwnershipError during cleanup so the primary error (such as FencingViolationError) propagates.",
+      "Cancelling or timing out a caller waiting in LeaseService.acquire() must never drop a wakeup for other queued callers or grant overlapping leases.",
+      "Preserve existing public class and method signatures across ManualClock, LeaseService, VersionedStorage, and StorageCoordinator (optional default parameters or internal helper methods are permitted).",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

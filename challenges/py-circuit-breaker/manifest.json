@@ -1,0 +1,33 @@
+{
+  "slug": "py-circuit-breaker",
+  "title": "Stabilize Async RPC Circuit Breaker Recovery and Fault Isolation",
+  "language": "python",
+  "difficulty": "MEDIUM",
+  "test_runner": "pytest",
+  "banned_paths": ["hidden_tests/", ".git/", "pyproject.toml"],
+  "banned_symbols": ["os.system", "subprocess.Popen", "eval", "exec"],
+  "brief": {
+    "estimatedMinutes": 30,
+    "symptomPreview": "Malformed caller requests trigger false upstream outages, while post-cooldown traffic bursts stampede recovering dependencies.",
+    "summary": "The resilient async RPC client wraps an upstream transport with a three-state circuit breaker (CLOSED, OPEN, HALF_OPEN) and request telemetry. Basic sequential calls and simple open/recovery flows pass, but production incidents under noisy client traffic, concurrent recovery bursts, mid-recovery faults, and cancelled requests cause false outages and cascading overload.",
+    "observedSymptoms": [
+      "A burst of invalid 4xx client requests causes healthy upstream dependencies to fail fast with CircuitOpenError, taking down unrelated valid traffic.",
+      "Immediately after a circuit cooldown expires under high concurrency, dozens of simultaneous requests hit a freshly recovering upstream service at once instead of probing cautiously.",
+      "When a recovery probe fails against a still-degraded upstream, subsequent traffic continues leaking through immediately instead of backing off for a fresh cooldown interval.",
+      "Client-side request cancellations or malformed requests during recovery either prematurely reopen the circuit or leave recovery traffic permanently blocked."
+    ],
+    "constraints": [
+      "Preserve public method signatures on ResilientRpcClient, CircuitBreaker, and BreakerConfig.",
+      "Only UpstreamServiceError and UpstreamTimeoutError count as upstream failures toward failure_threshold and HALF_OPEN re-opening. ClientBadRequestError must propagate to the caller without incrementing consecutive upstream failures, opening the circuit, tripping HALF_OPEN, or counting as a HALF_OPEN recovery success.",
+      "Once failure_threshold consecutive upstream failures occur in CLOSED, transition to OPEN and fail fast with CircuitOpenError (without invoking the transport) until cooldown_seconds elapse. A successful call in CLOSED resets the consecutive failure streak to 0.",
+      "After cooldown_seconds, enter HALF_OPEN allowing at most half_open_max_probes concurrent upstream probe calls; excess concurrent callers while probe slots are occupied must fail fast with CircuitOpenError without invoking the transport.",
+      "Reaching half_open_success_threshold successful probes transitions back to CLOSED with the consecutive failure count reset to 0 and full concurrency restored. Any upstream fault during HALF_OPEN immediately re-opens the circuit for a fresh cooldown_seconds window and resets recovery progress.",
+      "ClientBadRequestError or asyncio.CancelledError during an in-flight HALF_OPEN probe must release the probe slot cleanly without tripping or wedging HALF_OPEN.",
+      "Do not modify pyproject.toml or hidden_tests/, and avoid banned shell/eval calls."
+    ]
+  },
+  "test_commands": {
+    "public": "uv run pytest public_tests/",
+    "hidden": "uv run pytest hidden_tests/"
+  }
+}

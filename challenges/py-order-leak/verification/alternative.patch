@@ -1,0 +1,21 @@
+diff --git a/src/order_service.py b/src/order_service.py
+index 30da3e3..9b2fdb5 100644
+--- a/src/order_service.py
++++ b/src/order_service.py
+@@ -6,10 +6,12 @@ class OrderService:
+         self.pool = pool
+ 
+     async def process_order(self, order: Order) -> bool:
+-        conn = await self.pool.acquire(timeout=0.2)
+         if order.amount <= 0:
+             return False
+ 
+-        await conn.execute("INSERT INTO orders VALUES ($1, $2, $3)", order.order_id, order.user_id, order.amount)
+-        conn.close()
+-        return True
++        conn = await self.pool.acquire(timeout=0.2)
++        try:
++            await conn.execute("INSERT INTO orders VALUES ($1, $2, $3)", order.order_id, order.user_id, order.amount)
++            return True
++        finally:
++            conn.close()

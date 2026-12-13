@@ -1,0 +1,29 @@
+diff --git a/src/segment_writer.cpp b/src/segment_writer.cpp
+index aff4ace..3871fbc 100644
+--- a/src/segment_writer.cpp
++++ b/src/segment_writer.cpp
+@@ -10,8 +10,6 @@ SegmentWriter::SegmentWriter(HandlePool& pool,
+     : pool_(pool), encoder_(encoder), max_payload_bytes_(max_payload_bytes) {}
+ 
+ WriteResult SegmentWriter::write_record(const SegmentRecord& record) {
+-    const int handle = pool_.acquire();
+-
+     if (record.key.empty()) {
+         return WriteResult{false, -1, 0};
+     }
+@@ -20,7 +18,14 @@ WriteResult SegmentWriter::write_record(const SegmentRecord& record) {
+         return WriteResult{false, -1, 0};
+     }
+ 
+-    const std::string framed = encoder_.encode(record);
++    const int handle = pool_.acquire();
++    std::string framed;
++    try {
++        framed = encoder_.encode(record);
++    } catch (...) {
++        pool_.release(handle);
++        throw;
++    }
+ 
+     ++committed_count_;
+     total_bytes_written_ += framed.size();

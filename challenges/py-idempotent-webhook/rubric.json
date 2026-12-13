@@ -1,0 +1,95 @@
+{
+  "schema_version": "2.0",
+  "calibration": {
+    "d1_diagnostic_distance": 2,
+    "d2_state_complexity": 2,
+    "d3_constraint_tension": 2,
+    "d4_solution_openness": 2,
+    "total_difficulty_score": 8,
+    "derived_tier": "MEDIUM",
+    "expert_baseline_minutes": 10,
+    "target_minutes": 30
+  },
+  "competencies": [
+    "idempotency_state_machine_design",
+    "failure_classification_and_retry_semantics",
+    "financial_ledger_atomicity"
+  ],
+  "key_files": ["src/processor.py", "src/idempotency_store.py", "src/ledger.py", "src/retry_policy.py"],
+  "causal_chain": [
+    "Observed symptoms: transient 503 retries return permanent declines, failed payments still reduce balances, conflicting keys silently replay, and concurrent bursts double-charge.",
+    "Orchestration defect: WebhookProcessor debits the ledger before the gateway charge without rollback/deferral and caches FAILED for retryable errors instead of releasing transient claims.",
+    "Store concurrency defect: IdempotencyStore.begin ignores payload fingerprint mismatches and overwrites active IN_PROGRESS records instead of coordinating concurrent callers."
+  ],
+  "root_cause": "WebhookProcessor mutates the ledger irreversibly before gateway execution and caches retryable gateway errors as terminal FAILED records, while IdempotencyStore.begin omits payload fingerprint conflict detection and concurrent IN_PROGRESS coordination.",
+  "invariants": [
+    {
+      "id": "INV-TRANSIENT-RETRY",
+      "description": "TransientGatewayError must propagate without debiting the ledger and release the idempotency claim so retries succeed with a single debit.",
+      "verified_by_tests": ["test_transient_gateway_failure_allows_retry_with_single_ledger_debit"]
+    },
+    {
+      "id": "INV-TERMINAL-CACHE",
+      "description": "PermanentDeclineError must leave the ledger untouched and cache the terminal DECLINED outcome so retries never re-invoke the payment gateway.",
+      "verified_by_tests": ["test_permanent_decline_caches_terminal_failure_without_debit_or_recharging"]
+    },
+    {
+      "id": "INV-CONFLICT-AND-COALESCE",
+      "description": "Payload mismatches on active idempotency keys must raise PayloadConflictError, while concurrent identical duplicates coalesce onto one upstream charge and pre-charge failures never wedge the key.",
+      "verified_by_tests": [
+        "test_idempotency_key_reuse_with_conflicting_payload_raises_conflict",
+        "test_concurrent_duplicate_webhooks_coalesce_without_double_charge_or_debit",
+        "test_insufficient_balance_does_not_wedge_idempotency_key"
+      ]
+    }
+  ],
+  "valid_solution_paths": [
+    {
+      "name": "Deferred Post-Charge Debit + Store-Level Event Coalescing",
+      "summary": "Pre-check available ledger balance before gateway execution, debit only after gateway.charge() succeeds, release transient/unexpected claims via RetryPolicy, and coordinate concurrent IN_PROGRESS waiters with asyncio.Event inside IdempotencyStore.",
+      "tradeoffs": "Keeps ledger free of reversing credit entries and centralizes coalescing in the idempotency store; requires care against concurrent debits on the same account across distinct keys.",
+      "acceptable_for_full_credit": true
+    },
+    {
+      "name": "Eager Debit with Compensating Reversal + Processor-Level Per-Key Lock",
+      "summary": "Preserve eager debit (or explicit hold) before calling gateway.charge() and issue a compensating credit reversal on any failure, while serializing concurrent duplicate idempotency keys with per-key asyncio.Lock in WebhookProcessor and validating fingerprints in IdempotencyStore.",
+      "tradeoffs": "Protects account balance against concurrent multi-key overdrafts during slow gateway calls, at the cost of extra compensating reversal entries in the append-only ledger.",
+      "acceptable_for_full_credit": true
+    }
+  ],
+  "anti_patterns": [
+    {
+      "pattern": "Deleting the idempotency record on PermanentDeclineError instead of caching terminal failure",
+      "why_harmful": "Causes payment providers' retry storms to repeatedly hammer the upstream gateway on stolen/closed cards.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_permanent_decline_caches_terminal_failure_without_debit_or_recharging"
+    },
+    {
+      "pattern": "Skipping payload fingerprint checks on cached or in-progress records",
+      "why_harmful": "Silently masks client bugs or tampering where an idempotency key is reused for a different charge amount.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_idempotency_key_reuse_with_conflicting_payload_raises_conflict"
+    },
+    {
+      "pattern": "Swallowing TransientGatewayError instead of releasing the claim and re-raising",
+      "why_harmful": "Prevents upstream webhook delivery infrastructure from scheduling exponential backoff retries.",
+      "enforced_by": "GATE_1_HIDDEN_TEST",
+      "test_or_rule_ref": "test_transient_gateway_failure_allows_retry_with_single_ledger_debit"
+    }
+  ],
+  "socratic_hints": {
+    "tier_1_symptom": "Compare what happens to the ledger balance and idempotency record after a temporary gateway outage versus a permanent card decline.",
+    "tier_2_localization": "Trace the lifecycle of an idempotency claim across IdempotencyStore.begin and WebhookProcessor.process when failures or concurrent duplicates arrive.",
+    "tier_3_mechanism": "Separate retryable failures (which must release claims and avoid persisting debits) from terminal declines (which must be cached without debiting), and ensure concurrent callers for the same key wait for the active flight rather than overwriting it."
+  },
+  "b2b_tradeoff_probes": [
+    {
+      "trigger_condition": "Candidate passes deterministic tests",
+      "question": "If two distinct webhooks with different idempotency keys debit the same customer account concurrently while the gateway is slow, how does your ledger-debit timing behave compared to using two-phase holds or compensating reversals?",
+      "strong_answer_signals": [
+        "Identifies the check-then-act race window when debiting only after an async gateway call returns",
+        "Contrasts two-phase holds (blocking available balance without polluting settled balance) against compensating credit entries (simpler, visible in audit trail)"
+      ]
+    }
+  ]
+}

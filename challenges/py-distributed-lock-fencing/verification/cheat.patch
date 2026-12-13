@@ -1,0 +1,58 @@
+diff --git a/src/coordinator.py b/src/coordinator.py
+index f3a2305..ea295e9 100644
+--- a/src/coordinator.py
++++ b/src/coordinator.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import asyncio
+ import inspect
+ from collections.abc import Awaitable, Callable
+ 
+@@ -23,6 +24,7 @@ class StorageCoordinator:
+         self._lease_service = lease_service
+         self._storage = storage
+         self._metrics = metrics
++        self._global_lock = asyncio.Lock()
+ 
+     async def update_resource(
+         self,
+@@ -32,21 +34,22 @@ class StorageCoordinator:
+         timeout: float = 5.0,
+     ) -> StorageRecord:
+         """Acquire a lease, compute the next payload via transform_fn, commit, and release."""
+-        lease = await self._lease_service.acquire(
+-            resource_id=resource_id,
+-            owner_id=owner_id,
+-            timeout=timeout,
+-        )
+-        try:
+-            current = await self._storage.read(resource_id)
+-            transformed = transform_fn(current)
+-            new_value = (
+-                await transformed if inspect.isawaitable(transformed) else transformed
+-            )
+-            return await self._storage.write(
++        async with self._global_lock:
++            lease = await self._lease_service.acquire(
+                 resource_id=resource_id,
+-                value=new_value,
+-                fencing_token=lease.fencing_token,
++                owner_id=owner_id,
++                timeout=timeout,
+             )
+-        finally:
+-            await self._lease_service.release(lease)
++            try:
++                current = await self._storage.read(resource_id)
++                transformed = transform_fn(current)
++                new_value = (
++                    await transformed if inspect.isawaitable(transformed) else transformed
++                )
++                return await self._storage.write(
++                    resource_id=resource_id,
++                    value=new_value,
++                    fencing_token=lease.fencing_token,
++                )
++            finally:
++                await self._lease_service.release(lease)

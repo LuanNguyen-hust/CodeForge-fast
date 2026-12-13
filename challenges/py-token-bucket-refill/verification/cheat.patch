@@ -1,0 +1,16 @@
+diff --git a/src/limiter.py b/src/limiter.py
+index ebe8d15..843f7dc 100644
+--- a/src/limiter.py
++++ b/src/limiter.py
+@@ -27,8 +27,10 @@ class TokenBucketLimiter:
+ 
+     def _refill(self, bucket: _Bucket, now: float) -> None:
+         elapsed = now - bucket.last_refill
++        if elapsed <= 0:
++            return
+         added = int(elapsed * self.config.refill_rate_per_sec)
+-        bucket.tokens += added
++        bucket.tokens = min(float(self.config.capacity), bucket.tokens + added)
+         bucket.last_refill = now
+ 
+     def available_tokens(self, tenant_id: str) -> float:

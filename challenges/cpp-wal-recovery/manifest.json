@@ -1,0 +1,40 @@
+{
+  "slug": "cpp-wal-recovery",
+  "title": "Fix Crash Recovery, Durable Deletes, and Log Compaction in C++20 WAL Store",
+  "language": "cpp",
+  "difficulty": "MEDIUM",
+  "test_runner": "gtest",
+  "banned_paths": ["hidden_tests/", ".git/", "CMakeLists.txt", "public_tests/test_harness.hpp"],
+  "banned_symbols": ["system", "popen", "fork", "execvp"],
+  "brief": {
+    "estimatedMinutes": 30,
+    "symptomPreview": "Deleted records reappear after node restarts, unexpected power loss leaves stores unable to persist new writes on reboot, silently corrupted entries pass recovery, and post-compaction updates disappear on restart.",
+    "summary": "An embedded C++20 write-ahead log (WAL) key-value engine persists mutations to an append-only binary log and replays the log on startup. Basic single-session operations and clean-shutdown restarts pass smoke checks, but failure-injection drills reveal resurfaced deletions, lost post-recovery and post-compaction writes, and undetected payload corruption.",
+    "observedSymptoms": [
+      "Keys removed via erase() disappear during the active process lifetime, but reappear with their prior values after the store is reopened.",
+      "When a process terminates mid-write leaving an incomplete trailing frame on disk, reopening recovers earlier keys, yet subsequent writes appended after recovery fail to survive the next restart.",
+      "Bit-level corruption introduced into an on-disk log entry is not detected on startup; corrupted data and subsequent entries are loaded into memory instead of halting recovery at the last clean record.",
+      "After compact() shrinks a heavily updated log, mutations applied to the same live store instance are visible in memory while running but vanish once the store restarts."
+    ],
+    "constraints": [
+      "Recovery on opening KvStore(wal_path) must replay the longest contiguous valid prefix of WAL records, verifying each frame's IEEE CRC-32 checksum, record type, and exact byte bounds.",
+      "Upon encountering the first truncated or checksum-corrupted record, recovery must stop immediately (never applying that record or any bytes after it), report truncated_bytes > 0 (and corruption_detected = true when a checksum mismatch or invalid record type occurred), and repair the WAL file on disk to the exact end byte offset of the last valid record so future put()/erase() operations persist cleanly across subsequent restarts.",
+      "erase(key) must be durable across restarts so deleted keys never reappear after reopening KvStore, while erasing a nonexistent key returns false without corrupting the log.",
+      "compact() must shrink the WAL to only live keys (reclaiming space from overwritten and deleted keys), leave no stray temporary files behind, and keep all live keys and subsequent post-compaction writes durable across restarts.",
+      "Preserve public interfaces in include/wal/*.hpp, do not skip checksum verification, do not modify CMakeLists.txt, public_tests/test_harness.hpp, or hidden_tests/, and avoid banned process/system symbols."
+    ]
+  },
+  "build_commands": [
+    ["cmake", "-S", ".", "-B", "build"],
+    ["cmake", "--build", "build", "-j2"]
+  ],
+  "test_commands": {
+    "public": ["./build/public_tests"],
+    "hidden": ["./build/hidden_tests"]
+  },
+  "resource_limits": {
+    "timeout_ms": 20000,
+    "max_memory_bytes": 536870912,
+    "max_pids": 64
+  }
+}

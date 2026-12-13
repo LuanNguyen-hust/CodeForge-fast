@@ -1,0 +1,204 @@
+diff --git a/src/models.py b/src/models.py
+index 6b916d8..71abb2c 100644
+--- a/src/models.py
++++ b/src/models.py
+@@ -24,6 +24,8 @@ class JobRecord:
+     worker_id: Optional[str] = None
+     visible_at: Optional[float] = None
+     last_error: Optional[str] = None
++    active_lease_token: Optional[str] = None
++    lease_expires_at: Optional[float] = None
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/src/queue.py b/src/queue.py
+index 9915385..e3d4d31 100644
+--- a/src/queue.py
++++ b/src/queue.py
+@@ -1,11 +1,12 @@
+ from __future__ import annotations
+ 
+ import logging
++import math
+ from dataclasses import replace
+ from typing import Any, List, Optional
+ 
+ from src.clock import Clock, SystemClock
+-from src.errors import StaleLeaseError
++from src.errors import InvalidLeaseExtensionError
+ from src.models import JobLease, JobRecord, JobStatus
+ from src.store import InMemoryJobStore
+ 
+@@ -75,37 +76,41 @@ class JobQueue:
+             return None
+ 
+         job.attempt += 1
++        lease_token = self._next_lease_token(job.job_id, job.attempt)
++        expires_at = now + self._visibility_timeout
++
+         job.status = JobStatus.IN_FLIGHT
+         job.worker_id = worker_id
+-        job.visible_at = now + self._visibility_timeout
++        job.active_lease_token = lease_token
++        job.lease_expires_at = expires_at
++        job.visible_at = expires_at
+         job.updated_at = now
+         self._store.save(job)
+ 
+-        lease_token = self._next_lease_token(job.job_id, job.attempt)
+         return JobLease(
+             job_id=job.job_id,
+             payload=dict(job.payload),
+             attempt=job.attempt,
+             lease_token=lease_token,
+-            expires_at=job.visible_at,
++            expires_at=expires_at,
+         )
+ 
+     def ack(self, job_id: str, lease_token: str) -> None:
+-        job = self._store.get(job_id)
+-        if job.status != JobStatus.IN_FLIGHT:
+-            raise StaleLeaseError(f"Job '{job_id}' is not currently in flight")
++        now = self._clock.now()
++        job = self._store.validate_active_lease(job_id, lease_token, now)
+ 
+         logger.debug("Acking job %s with lease token %s", job_id, lease_token)
+         job.status = JobStatus.COMPLETED
+         job.worker_id = None
++        job.active_lease_token = None
++        job.lease_expires_at = None
+         job.visible_at = None
+-        job.updated_at = self._clock.now()
++        job.updated_at = now
+         self._store.save(job)
+ 
+     def nack(self, job_id: str, lease_token: str, reason: str = "") -> None:
+-        job = self._store.get(job_id)
+-        if job.status != JobStatus.IN_FLIGHT:
+-            raise StaleLeaseError(f"Job '{job_id}' is not currently in flight")
++        now = self._clock.now()
++        job = self._store.validate_active_lease(job_id, lease_token, now)
+ 
+         logger.debug(
+             "Nacking job %s with lease token %s (reason=%s)",
+@@ -113,11 +118,16 @@ class JobQueue:
+             lease_token,
+             reason,
+         )
+-        job.status = JobStatus.QUEUED
+         job.worker_id = None
++        job.active_lease_token = None
++        job.lease_expires_at = None
+         job.visible_at = None
+         job.last_error = reason or job.last_error
+-        job.updated_at = self._clock.now()
++        job.updated_at = now
++        if job.attempt >= job.max_attempts:
++            job.status = JobStatus.DEAD_LETTERED
++        else:
++            job.status = JobStatus.QUEUED
+         self._store.save(job)
+ 
+     def extend_lease(
+@@ -126,17 +136,22 @@ class JobQueue:
+         lease_token: str,
+         extra_seconds: float,
+     ) -> JobLease:
+-        job = self._store.get(job_id)
++        extension = float(extra_seconds)
++        if not math.isfinite(extension) or extension <= 0:
++            raise InvalidLeaseExtensionError("extra_seconds must be a positive finite number")
++
+         now = self._clock.now()
+-        base = job.visible_at if job.visible_at is not None else now
+-        new_expires_at = base + float(extra_seconds)
++        job = self._store.validate_active_lease(job_id, lease_token, now)
++        assert job.lease_expires_at is not None
++        new_expires_at = job.lease_expires_at + extension
+ 
+         logger.debug(
+             "Extending lease for job %s (token=%s) by %.2fs",
+             job_id,
+             lease_token,
+-            extra_seconds,
++            extension,
+         )
++        job.lease_expires_at = new_expires_at
+         job.visible_at = new_expires_at
+         job.updated_at = now
+         self._store.save(job)
+@@ -154,4 +169,5 @@ class JobQueue:
+         return replace(job, payload=dict(job.payload))
+ 
+     def dead_letter_jobs(self) -> List[JobRecord]:
++        self._store.reconcile_expired(self._clock.now())
+         return self._store.list_by_status(JobStatus.DEAD_LETTERED)
+diff --git a/src/store.py b/src/store.py
+index 8c202c6..9490e76 100644
+--- a/src/store.py
++++ b/src/store.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ from dataclasses import replace
+ from typing import Dict, List, Optional
+ 
+-from src.errors import JobNotFoundError
++from src.errors import JobNotFoundError, StaleLeaseError
+ from src.models import JobRecord, JobStatus
+ 
+ 
+@@ -27,15 +27,48 @@ class InMemoryJobStore:
+             raise JobNotFoundError(f"Job '{job.job_id}' does not exist")
+         self._jobs[job.job_id] = job
+ 
++    def reconcile_expired(self, now: float) -> None:
++        """Transition expired IN_FLIGHT leases back to QUEUED or to DEAD_LETTERED."""
++        for job in self._jobs.values():
++            if job.status != JobStatus.IN_FLIGHT:
++                continue
++            expires_at = (
++                job.lease_expires_at if job.lease_expires_at is not None else job.visible_at
++            )
++            if expires_at is None or now < expires_at:
++                continue
++
++            job.worker_id = None
++            job.visible_at = None
++            job.active_lease_token = None
++            job.lease_expires_at = None
++            job.updated_at = now
++            job.last_error = "visibility timeout expired"
++            if job.attempt >= job.max_attempts:
++                job.status = JobStatus.DEAD_LETTERED
++            else:
++                job.status = JobStatus.QUEUED
++
++    def validate_active_lease(self, job_id: str, lease_token: str, now: float) -> JobRecord:
++        """Verify job is IN_FLIGHT with a matching, non-expired fencing lease token."""
++        job = self.get(job_id)
++        expires_at = job.lease_expires_at if job.lease_expires_at is not None else job.visible_at
++        if (
++            job.status != JobStatus.IN_FLIGHT
++            or not job.active_lease_token
++            or job.active_lease_token != lease_token
++            or expires_at is None
++            or now >= expires_at
++        ):
++            raise StaleLeaseError(
++                f"Lease token '{lease_token}' is stale or expired for job '{job_id}'"
++            )
++        return job
++
+     def next_claimable(self, now: float) -> Optional[JobRecord]:
++        self.reconcile_expired(now)
+         for job in self._jobs.values():
+-            if job.status == JobStatus.QUEUED:
+-                return job
+-            if (
+-                job.status == JobStatus.IN_FLIGHT
+-                and job.visible_at is not None
+-                and job.visible_at <= now
+-            ):
++            if job.status == JobStatus.QUEUED and job.attempt < job.max_attempts:
+                 return job
+         return None
+ 
