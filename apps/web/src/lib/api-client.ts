@@ -95,6 +95,26 @@ const ChallengeDetailSchema = ChallengeSummarySchema.extend({
   ),
 });
 
+const SubmissionRecordSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  executionStatus: z.nativeEnum(ExecutionStatus),
+  deterministicPass: z.boolean(),
+  publicTestsPassed: z.number().int(),
+  hiddenTestsPassed: z.number().int(),
+  peakMemoryKb: z.number(),
+  cpuTimeUs: z.number(),
+  astDiffSummary: z.object({
+    modifiedFunctions: z.array(z.string()),
+    modifiedClasses: z.array(z.string()),
+    complexityDelta: z.number().int(),
+    locDelta: z.number().int().optional(),
+    bannedViolations: z.array(z.string()),
+    sanitizedDiff: z.string(),
+  }),
+  createdAt: z.string(),
+});
+
 const SessionSummarySchema = z.object({
   id: z.string(),
   userId: z.string(),
@@ -105,8 +125,11 @@ const SessionSummarySchema = z.object({
   status: z.enum(['ACTIVE', 'SUBMITTED', 'GRADED']),
   lastFlushedSeqId: z.number().int(),
   startedAt: z.string(),
+  expiresAt: z.string().nullable().optional(),
+  serverNow: z.string().optional(),
   submittedAt: z.string().nullable(),
   currentPatch: z.string().optional(),
+  latestSubmission: SubmissionRecordSchema.nullable().optional(),
 });
 
 const AstSummarySchema = z.object({
@@ -135,19 +158,6 @@ const ExecutionResponseSchema = z.object({
   astSummary: AstSummarySchema.optional(),
 });
 
-const SubmissionRecordSchema = z.object({
-  id: z.string(),
-  sessionId: z.string(),
-  executionStatus: z.nativeEnum(ExecutionStatus),
-  deterministicPass: z.boolean(),
-  publicTestsPassed: z.number().int(),
-  hiddenTestsPassed: z.number().int(),
-  peakMemoryKb: z.number(),
-  cpuTimeUs: z.number(),
-  astDiffSummary: AstSummarySchema,
-  createdAt: z.string(),
-});
-
 const SubmitSolutionResponseSchema = z.object({
   submission: SubmissionRecordSchema,
   execution: ExecutionResponseSchema,
@@ -165,19 +175,43 @@ const SyncPatchResponseSchema = z.object({
 export interface FetchApiClientOptions {
   baseUrl: string;
   timeoutMs: number;
+  executionTimeoutMs?: number;
   fetchFn?: typeof fetch;
   getAuthHeaders?: () => Record<string, string>;
+}
+
+function parseResponseSchema<T>(schema: z.ZodType<T>, data: unknown): T {
+  const parsed = schema.safeParse(data);
+  if (!parsed.success) {
+    throw new ApiClientError(502, 'INVALID_RESPONSE', 'Unexpected API response format');
+  }
+  return parsed.data;
+}
+
+function parseRetryAfterHeader(retryHeader: string | null): number | undefined {
+  if (!retryHeader) return undefined;
+  const trimmed = retryHeader.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Number.parseInt(trimmed, 10);
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isNaN(parsedMs)) {
+    return Math.max(0, Math.ceil((parsedMs - Date.now()) / 1000));
+  }
+  return undefined;
 }
 
 export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly executionTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly getAuthHeaders: () => Record<string, string>;
 
   constructor(options: FetchApiClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs;
+    this.executionTimeoutMs = options.executionTimeoutMs ?? options.timeoutMs;
     const providedFetch = options.fetchFn;
     this.fetchFn =
       !providedFetch || providedFetch === globalThis.fetch
@@ -188,7 +222,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
 
   async listChallenges(signal?: AbortSignal): Promise<ChallengeSummary[]> {
     const data = await this.requestJson('/api/challenges', { method: 'GET' }, signal);
-    return ListChallengesResponseSchema.parse(data).challenges;
+    return parseResponseSchema(ListChallengesResponseSchema, data).challenges;
   }
 
   async getChallenge(slug: string, signal?: AbortSignal): Promise<ChallengeDetail> {
@@ -197,7 +231,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       { method: 'GET' },
       signal
     );
-    return ChallengeDetailSchema.parse(data);
+    return parseResponseSchema(ChallengeDetailSchema, data);
   }
 
   async createSession(
@@ -212,7 +246,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       },
       signal
     );
-    return SessionSummarySchema.parse(data);
+    return parseResponseSchema(SessionSummarySchema, data);
   }
 
   async getSession(sessionId: string, signal?: AbortSignal): Promise<SessionSummary> {
@@ -221,7 +255,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       { method: 'GET' },
       signal
     );
-    return SessionSummarySchema.parse(data);
+    return parseResponseSchema(SessionSummarySchema, data);
   }
 
   async syncPatch(
@@ -237,7 +271,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       },
       signal
     );
-    return SyncPatchResponseSchema.parse(data);
+    return parseResponseSchema(SyncPatchResponseSchema, data);
   }
 
   async runPublicTests(
@@ -252,9 +286,10 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       },
-      signal
+      signal,
+      this.executionTimeoutMs
     );
-    return ExecutionResponseSchema.parse(data);
+    return parseResponseSchema(ExecutionResponseSchema, data);
   }
 
   async submitSolution(
@@ -269,20 +304,23 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
         method: 'POST',
         body: JSON.stringify(body),
       },
-      signal
+      signal,
+      this.executionTimeoutMs
     );
-    return SubmitSolutionResponseSchema.parse(data);
+    return parseResponseSchema(SubmitSolutionResponseSchema, data);
   }
 
   private async requestJson(
     path: string,
     init: RequestInit,
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    timeoutOverrideMs?: number
   ): Promise<unknown> {
     if (callerSignal?.aborted) {
       throw new ApiClientError(0, 'REQUEST_ABORTED', 'Request aborted by caller');
     }
 
+    const effectiveTimeoutMs = timeoutOverrideMs ?? this.timeoutMs;
     const controller = new AbortController();
     let timedOut = false;
     let abortedByCaller = false;
@@ -296,7 +334,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, this.timeoutMs);
+    }, effectiveTimeoutMs);
 
     try {
       const headers: Record<string, string> = {
@@ -321,11 +359,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       }
 
       if (!response.ok) {
-        const retryHeader = response.headers.get('Retry-After');
-        const retryAfterSeconds =
-          retryHeader && /^\d+$/.test(retryHeader.trim())
-            ? Number.parseInt(retryHeader.trim(), 10)
-            : undefined;
+        const retryAfterSeconds = parseRetryAfterHeader(response.headers.get('Retry-After'));
         const envelope = ErrorEnvelopeSchema.safeParse(parsedBody);
         const code = envelope.success && envelope.data.error ? envelope.data.error : `HTTP_${response.status}`;
         const message =
@@ -347,7 +381,7 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
         throw new ApiClientError(
           408,
           'REQUEST_TIMEOUT',
-          `Request timed out after ${this.timeoutMs}ms`
+          `Request timed out after ${effectiveTimeoutMs}ms`
         );
       }
       throw new ApiClientError(

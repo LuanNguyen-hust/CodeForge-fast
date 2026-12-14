@@ -349,4 +349,58 @@ describe('createWorkspaceStore & selectors', () => {
     store.getState().dispose();
     store2.getState().dispose();
   });
+
+  it('guards against cross-challenge run/submit corruption, session slug mismatch, and unmemoized selectors', async () => {
+    let resolveSlowRun!: (res: ExecutionResponse) => void;
+    const api = makeMockApi({
+      createSession: vi
+        .fn()
+        .mockResolvedValueOnce(makeSession({ id: 'sess-A', challengeSlug: 'py-order-leak' }))
+        .mockResolvedValueOnce(makeSession({ id: 'sess-B', challengeSlug: 'cpp-ledger' })),
+      runPublicTests: vi.fn(
+        () =>
+          new Promise<ExecutionResponse>((resolve) => {
+            resolveSlowRun = resolve;
+          })
+      ),
+      getSession: vi.fn(async () =>
+        makeSession({ id: 'sess-wrong', challengeSlug: 'other-challenge' })
+      ),
+    });
+
+    const store = createWorkspaceStore({ apiClient: api, config });
+    await store.getState().openChallengeWorkspace({ challengeSlug: 'py-order-leak' });
+
+    // Memoized selectors stay referentially stable across unrelated calls
+    const tree1 = selectFileTree(store.getState());
+    const tree2 = selectFileTree(store.getState());
+    expect(tree1).toBe(tree2);
+    expect(selectDirtyFiles(store.getState())).toBe(selectDirtyFiles(store.getState()));
+    expect(selectDiffStats(store.getState())).toBe(selectDiffStats(store.getState()));
+
+    // Start slow run on challenge A, then switch to challenge B before A finishes
+    const slowRunPromise = store.getState().runCode();
+    await vi.waitFor(() => expect(api.runPublicTests).toHaveBeenCalledTimes(1));
+    await store.getState().openChallengeWorkspace({ challengeSlug: 'cpp-ledger' });
+    resolveSlowRun(makeOkExecution(99));
+    await slowRunPromise;
+
+    // Challenge B's state must not be polluted by Challenge A's aborted/late run
+    expect(store.getState().session?.id).toBe('sess-B');
+    expect(store.getState().lastExecution).toBeNull();
+    expect(store.getState().executionError).toBeNull();
+
+    // Rejects resuming a session whose challengeSlug does not match target challenge
+    await store.getState().openChallengeWorkspace({
+      challengeSlug: 'py-order-leak',
+      existingSessionId: 'sess-wrong',
+    });
+    expect(store.getState().workspaceStatus).toBe('error');
+    expect(store.getState().workspaceError).toContain('other-challenge');
+
+    // dispose() clears stale session and challenge state
+    store.getState().dispose();
+    expect(store.getState().session).toBeNull();
+    expect(store.getState().challenge).toBeNull();
+  });
 });

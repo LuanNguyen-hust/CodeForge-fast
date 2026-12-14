@@ -1,3 +1,4 @@
+import { notFound } from 'next/navigation';
 import type { SessionMode } from '@codeforge/shared-types';
 import { WorkspaceShell } from '../../../components/workspace/WorkspaceShell';
 
@@ -11,6 +12,12 @@ export default async function WorkspacePage({
   searchParams,
 }: WorkspacePageProps) {
   const { slug } = await params;
+  let decodedSlug = slug;
+  try {
+    decodedSlug = decodeURIComponent(slug);
+  } catch {
+    notFound();
+  }
   const resolvedSearch = await searchParams;
   const mode: SessionMode =
     resolvedSearch.mode === 'B2B_OA' ? 'B2B_OA' : 'B2C_TRAIN';
@@ -22,7 +29,7 @@ export default async function WorkspacePage({
 
   return (
     <WorkspaceShell
-      slug={decodeURIComponent(slug)}
+      slug={decodedSlug}
       initialMode={mode}
       initialSessionId={sessionId}
     />

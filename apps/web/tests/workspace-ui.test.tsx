@@ -667,4 +667,48 @@ describe('WorkspaceShell UI integration', () => {
       expect(screen.getByText(/Synced · \d+ B/)).toBeInTheDocument();
     });
   });
+
+  it('never fabricates PASSED on refreshed submitted sessions and hides retry buttons for locked OA assessments', async () => {
+    const submittedSession = makeSession({
+      id: 'sess-refreshed-unknown',
+      status: 'SUBMITTED',
+      mode: 'B2B_OA',
+      oaAssessmentId: '99999999-9999-4999-8999-999999999999',
+      submittedAt: new Date().toISOString(),
+      latestSubmission: null,
+    });
+
+    const api = makeMockApi({
+      getSession: vi.fn(async () => submittedSession),
+    });
+    const fakeMonaco = createFakeMonacoRuntime();
+    const store = createWorkspaceStore({ apiClient: api, config });
+
+    render(
+      <ThemeProvider>
+        <WorkspaceShell
+          slug="py-order-leak"
+          initialMode="B2B_OA"
+          initialSessionId="sess-refreshed-unknown"
+          store={store}
+          loadMonaco={fakeMonaco.loadMonaco}
+        />
+      </ThemeProvider>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Session Submitted — Evaluation summary unavailable')
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText('Submission Passed All Deterministic Gates')
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Continue Editing (New Attempt)' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Reset to Baseline' })
+    ).not.toBeInTheDocument();
+  });
 });

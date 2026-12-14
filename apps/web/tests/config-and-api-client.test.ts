@@ -228,4 +228,26 @@ describe('FetchCodeForgeApiClient', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('treats empty env vars as defaults and wraps invalid API JSON schema as 502 INVALID_RESPONSE', async () => {
+    const cfg = loadWebConfig({
+      NEXT_PUBLIC_API_BASE_URL: '',
+      NEXT_PUBLIC_PATCH_SYNC_DEBOUNCE_MS: '',
+      NEXT_PUBLIC_MAX_PATCH_BYTES: '',
+      NEXT_PUBLIC_REQUEST_TIMEOUT_MS: '',
+      NEXT_PUBLIC_DEV_USER_ID: '',
+    });
+    expect(cfg.apiBaseUrl).toBe('http://localhost:3001');
+    expect(cfg.requestTimeoutMs).toBe(20_000);
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: vi.fn(async () => new Response('<html>502 Bad Gateway</html>', { status: 200 })) as unknown as typeof fetch,
+    });
+    await expect(client.listChallenges()).rejects.toMatchObject({
+      statusCode: 502,
+      code: 'INVALID_RESPONSE',
+    });
+  });
 });

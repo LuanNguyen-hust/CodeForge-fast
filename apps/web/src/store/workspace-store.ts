@@ -20,7 +20,8 @@ import {
 } from '../lib/patch-sync-scheduler';
 import {
   applyUnifiedPatchToBuffers,
-  generateUnifiedDiff,
+  generateUnifiedDiffWithStats,
+  type DiffStats,
 } from '../lib/unified-diff';
 
 export interface WorkspaceFileBuffer {
@@ -66,6 +67,7 @@ export interface WorkspaceStoreState {
   activeFilePath: string | null;
   editorViewMode: 'code' | 'diff';
   currentPatch: string;
+  diffStats: DiffStats;
   patchRevision: number;
   syncStatus: PatchSyncStatus;
   syncError: string | null;
@@ -128,11 +130,18 @@ function mapExecutionError(err: unknown, fallbackMessage: string): ExecutionErro
   };
 }
 
-function buildDiffFromRecord(
+const EMPTY_DIFF_STATS: DiffStats = {
+  modifiedFileCount: 0,
+  linesAdded: 0,
+  linesRemoved: 0,
+  patchBytes: 0,
+};
+
+function buildDiffAndStatsFromRecord(
   files: Record<string, WorkspaceFileBuffer>,
   fileOrder: readonly string[]
-): string {
-  return generateUnifiedDiff(
+): { patch: string; stats: DiffStats } {
+  return generateUnifiedDiffWithStats(
     fileOrder.map((path) => {
       const f = files[path];
       return {
@@ -182,6 +191,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
     activeFilePath: null,
     editorViewMode: 'code',
     currentPatch: '',
+    diffStats: EMPTY_DIFF_STATS,
     patchRevision: 0,
     syncStatus: 'idle',
     syncError: null,
@@ -205,10 +215,23 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       set({
         workspaceStatus: 'loading',
         workspaceError: null,
+        challenge: null,
+        session: null,
+        files: {},
+        fileOrder: [],
+        openTabs: [],
+        activeFilePath: null,
+        editorViewMode: 'code',
+        currentPatch: '',
+        diffStats: EMPTY_DIFF_STATS,
+        patchRevision: 0,
+        syncStatus: 'idle',
+        syncError: null,
         executionPhase: 'idle',
         executionError: null,
         executionErrorInfo: null,
         lastExecution: null,
+        executionHistory: [],
         lastSubmission: null,
       });
 
@@ -230,6 +253,12 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
         if (seq !== openSequence || signal.aborted) {
           return;
+        }
+
+        if (session.challengeSlug !== challenge.slug) {
+          throw new Error(
+            `Session belongs to '${session.challengeSlug}', expected '${challenge.slug}'`
+          );
         }
 
         const initialPatch = params.existingSessionId
@@ -273,18 +302,25 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
               ? [preferredActive]
               : [];
 
-        const normalizedPatch = buildDiffFromRecord(files, fileOrder);
+        const { patch: normalizedPatch, stats: initialDiffStats } = buildDiffAndStatsFromRecord(
+          files,
+          fileOrder
+        );
 
         let initialSyncStatus: PatchSyncStatus =
           initialPatch.length > 0 ? 'synced' : 'idle';
         let initialSyncError: string | null = null;
+        let initialRevision = 0;
 
         if (!params.existingSessionId && normalizedPatch.length > 0) {
+          initialRevision = 1;
+          scheduler.seedPending(normalizedPatch, initialRevision);
           try {
             await deps.apiClient.syncPatch(session.id, normalizedPatch, signal);
             if (seq !== openSequence || signal.aborted) {
               return;
             }
+            scheduler.reset(initialRevision);
             initialSyncStatus = 'synced';
           } catch (syncErr) {
             if (seq !== openSequence || signal.aborted) {
@@ -311,7 +347,8 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           activeFilePath: preferredActive,
           editorViewMode: 'code',
           currentPatch: normalizedPatch,
-          patchRevision: 0,
+          diffStats: initialDiffStats,
+          patchRevision: initialRevision,
           syncStatus: initialSyncStatus,
           syncError: initialSyncError,
           executionPhase: 'idle',
@@ -319,7 +356,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           executionErrorInfo: null,
           lastExecution: null,
           executionHistory: [],
-          lastSubmission: null,
+          lastSubmission: session.latestSubmission ?? null,
         });
       } catch (err) {
         if (seq !== openSequence || signal.aborted) {
@@ -370,7 +407,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
     updateFileContent(filePath: string, nextContent: string): void {
       const state = get();
-      if (state.workspaceStatus !== 'ready' || state.session?.status !== 'ACTIVE') {
+      if (
+        state.workspaceStatus !== 'ready' ||
+        state.session?.status !== 'ACTIVE' ||
+        state.executionPhase === 'submitting'
+      ) {
         return;
       }
       const target = state.files[filePath];
@@ -386,12 +427,16 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           isDirty: nextContent !== target.originalContent,
         },
       };
-      const nextPatch = buildDiffFromRecord(nextFiles, state.fileOrder);
+      const { patch: nextPatch, stats: nextStats } = buildDiffAndStatsFromRecord(
+        nextFiles,
+        state.fileOrder
+      );
       const nextRevision = state.patchRevision + 1;
 
       set({
         files: nextFiles,
         currentPatch: nextPatch,
+        diffStats: nextStats,
         patchRevision: nextRevision,
       });
       scheduler.schedule(nextPatch, nextRevision);
@@ -399,7 +444,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
     revertFile(filePath: string): void {
       const state = get();
-      if (state.workspaceStatus !== 'ready' || state.session?.status !== 'ACTIVE') {
+      if (
+        state.workspaceStatus !== 'ready' ||
+        state.session?.status !== 'ACTIVE' ||
+        state.executionPhase === 'submitting'
+      ) {
         return;
       }
       const target = state.files[filePath];
@@ -415,12 +464,16 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           isDirty: false,
         },
       };
-      const nextPatch = buildDiffFromRecord(nextFiles, state.fileOrder);
+      const { patch: nextPatch, stats: nextStats } = buildDiffAndStatsFromRecord(
+        nextFiles,
+        state.fileOrder
+      );
       const nextRevision = state.patchRevision + 1;
 
       set({
         files: nextFiles,
         currentPatch: nextPatch,
+        diffStats: nextStats,
         patchRevision: nextRevision,
       });
       scheduler.schedule(nextPatch, nextRevision);
@@ -428,7 +481,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
     revertAllFiles(): void {
       const state = get();
-      if (state.workspaceStatus !== 'ready' || state.session?.status !== 'ACTIVE') {
+      if (
+        state.workspaceStatus !== 'ready' ||
+        state.session?.status !== 'ACTIVE' ||
+        state.executionPhase === 'submitting'
+      ) {
         return;
       }
       const nextFiles: Record<string, WorkspaceFileBuffer> = {};
@@ -452,6 +509,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       set({
         files: nextFiles,
         currentPatch: '',
+        diffStats: EMPTY_DIFF_STATS,
         patchRevision: nextRevision,
       });
       scheduler.schedule('', nextRevision);
@@ -472,6 +530,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         return null;
       }
 
+      const openSeq = openSequence;
       executionAbortController?.abort();
       executionAbortController = new AbortController();
       const signal = executionAbortController.signal;
@@ -485,7 +544,14 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
       try {
         await scheduler.flushNow();
-        const response = await deps.apiClient.runPublicTests(sessionId, undefined, signal);
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
+        const patchToRun = get().currentPatch;
+        const response = await deps.apiClient.runPublicTests(sessionId, patchToRun, signal);
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
         const entry: ExecutionLogEntry = {
           id: `exec-${++logSeq}`,
           mode: 'PUBLIC_RUN',
@@ -499,6 +565,9 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         }));
         return response;
       } catch (err) {
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
         const info = mapExecutionError(err, 'Test execution failed');
         set({
           executionPhase: 'idle',
@@ -520,6 +589,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         return null;
       }
 
+      const openSeq = openSequence;
       executionAbortController?.abort();
       executionAbortController = new AbortController();
       const signal = executionAbortController.signal;
@@ -533,7 +603,14 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
 
       try {
         await scheduler.flushNow();
-        const result = await deps.apiClient.submitSolution(sessionId, undefined, signal);
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
+        const patchToSubmit = get().currentPatch;
+        const result = await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal);
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
         scheduler.cancel();
 
         const entry: ExecutionLogEntry = {
@@ -557,6 +634,9 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         }));
         return result;
       } catch (err) {
+        if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
         const info = mapExecutionError(err, 'Submission failed');
         set({
           executionPhase: 'idle',
@@ -577,7 +657,29 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       openAbortController = null;
       executionAbortController?.abort();
       executionAbortController = null;
-      scheduler.cancel();
+      scheduler.reset(0);
+      set({
+        workspaceStatus: 'idle',
+        workspaceError: null,
+        challenge: null,
+        session: null,
+        files: {},
+        fileOrder: [],
+        openTabs: [],
+        activeFilePath: null,
+        editorViewMode: 'code',
+        currentPatch: '',
+        diffStats: EMPTY_DIFF_STATS,
+        patchRevision: 0,
+        syncStatus: 'idle',
+        syncError: null,
+        executionPhase: 'idle',
+        executionError: null,
+        executionErrorInfo: null,
+        lastExecution: null,
+        executionHistory: [],
+        lastSubmission: null,
+      });
     },
   }));
 

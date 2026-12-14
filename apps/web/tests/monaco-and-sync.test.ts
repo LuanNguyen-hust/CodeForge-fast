@@ -290,4 +290,55 @@ describe('PatchSyncScheduler', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(synced).toEqual(['immediate-patch']);
   });
+
+  it('flushNow() loops until latest revision is synced, propagates errors, and supports seedPending + backoff retry', async () => {
+    let resolveFirst!: () => void;
+    const synced: string[] = [];
+    const syncFn = vi
+      .fn<(patch: string, signal: AbortSignal) => Promise<void>>()
+      .mockImplementationOnce(
+        (patch) =>
+          new Promise<void>((resolve) => {
+            resolveFirst = () => {
+              synced.push(patch);
+              resolve();
+            };
+          })
+      )
+      .mockImplementationOnce(async (patch) => {
+        synced.push(patch);
+      });
+
+    const scheduler = new PatchSyncScheduler({
+      debounceMs: 200,
+      maxPatchBytes: 1024,
+      syncFn,
+      onStateChange: () => {},
+    });
+
+    // Trigger rev1 flush, then schedule rev2 while rev1 is in flight -> flushNow must sync rev2 too
+    scheduler.schedule('patch-v1', 1);
+    const flushPromise = scheduler.flushNow();
+    scheduler.schedule('patch-v2', 2);
+    resolveFirst();
+    await flushPromise;
+    expect(synced).toEqual(['patch-v1', 'patch-v2']);
+
+    // seedPending after failed initial sync allows Retry Sync via flushNow()
+    const retrySyncFn = vi
+      .fn<(patch: string, signal: AbortSignal) => Promise<void>>()
+      .mockRejectedValueOnce(new Error('503 temporary'))
+      .mockResolvedValueOnce(undefined);
+    const retryScheduler = new PatchSyncScheduler({
+      debounceMs: 200,
+      maxPatchBytes: 1024,
+      syncFn: retrySyncFn,
+      onStateChange: () => {},
+    });
+    retryScheduler.seedPending('seeded-fix', 1);
+    await expect(retryScheduler.flushNow()).rejects.toThrow('503 temporary');
+    await retryScheduler.flushNow();
+    expect(retrySyncFn).toHaveBeenCalledTimes(2);
+    expect(retrySyncFn).toHaveBeenLastCalledWith('seeded-fix', expect.any(AbortSignal));
+  });
 });

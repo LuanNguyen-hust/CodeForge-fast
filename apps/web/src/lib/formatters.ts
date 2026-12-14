@@ -85,7 +85,11 @@ export function formatSignedDelta(value: number): string {
 export type DiffLineKind = 'meta' | 'hunk' | 'add' | 'del' | 'context';
 
 export function classifyDiffLine(line: string): DiffLineKind {
-  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
+  if (
+    line.startsWith('+++ ') ||
+    line.startsWith('--- ') ||
+    line.startsWith('diff --git ')
+  ) {
     return 'meta';
   }
   if (line.startsWith('@@')) return 'hunk';

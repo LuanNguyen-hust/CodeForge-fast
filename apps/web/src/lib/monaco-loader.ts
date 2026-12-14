@@ -13,10 +13,17 @@ export function loadCodeForgeMonaco(): Promise<typeof Monaco> {
         vs: '/monaco/vs',
       },
     });
-    monacoPromise = loader.init().then((monaco) => {
-      registerCodeForgeMonacoThemes(monaco);
-      return monaco;
-    });
+    monacoPromise = loader
+      .init()
+      .then((monaco) => {
+        registerCodeForgeMonacoThemes(monaco);
+        return monaco;
+      })
+      .catch((err) => {
+        // Clear poisoned promise so transient load failures can recover on retry/navigation.
+        monacoPromise = null;
+        throw err;
+      });
   }
   return monacoPromise;
 }

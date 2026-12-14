@@ -130,20 +130,25 @@ export function ConsoleDrawer({
   const bannedViolations = ast?.bannedViolations ?? [];
   const hasAstViolations = bannedViolations.length > 0;
   const isSubmitted = Boolean(session && session.status !== 'ACTIVE');
+  const isLockedOaAssessment = Boolean(
+    session && session.mode === 'B2B_OA' && session.oaAssessmentId
+  );
 
+  const hasSubmissionVerdict = Boolean(lastSubmission || lastExecution);
   const submissionVerdictStatus =
-    lastSubmission?.executionStatus ?? lastExecution?.status ?? ExecutionStatus.PASSED;
-  const submissionPassed =
-    lastSubmission?.deterministicPass ??
-    submissionVerdictStatus === ExecutionStatus.PASSED;
+    lastSubmission?.executionStatus ?? lastExecution?.status ?? null;
+  const submissionPassed = hasSubmissionVerdict
+    ? (lastSubmission?.deterministicPass ?? submissionVerdictStatus === ExecutionStatus.PASSED)
+    : false;
   const submissionPassedCount =
     lastExecution?.passedCount ??
     (lastSubmission
       ? lastSubmission.publicTestsPassed + lastSubmission.hiddenTestsPassed
       : 0);
   const submissionFailedCount =
-    lastExecution?.failedCount ?? (submissionPassed ? 0 : 1);
-  const submissionExitCode = lastExecution?.exitCode ?? (submissionPassed ? 0 : 1);
+    lastExecution?.failedCount ?? (hasSubmissionVerdict && submissionPassed ? 0 : 1);
+  const submissionExitCode =
+    lastExecution?.exitCode ?? (hasSubmissionVerdict && submissionPassed ? 0 : 1);
   const submissionMemoryKb =
     lastExecution?.peakMemoryKb ?? lastSubmission?.peakMemoryKb ?? 0;
   const submissionCpuUs = lastExecution?.cpuTimeUs ?? lastSubmission?.cpuTimeUs ?? 0;
@@ -387,39 +392,53 @@ export function ConsoleDrawer({
               {isSubmitted ? (
                 <div className="submission-result-panel">
                   <div
-                    className={`result-verdict-row ${submissionPassed ? 'verdict-pass' : 'verdict-fail'}`}
+                    className={`result-verdict-row ${
+                      !hasSubmissionVerdict
+                        ? ''
+                        : submissionPassed
+                          ? 'verdict-pass'
+                          : 'verdict-fail'
+                    }`}
                     role="status"
                     aria-live="polite"
                   >
                     <div className="result-verdict-left">
                       <span
-                        className={`pill ${getExecutionStatusPillClass(submissionVerdictStatus)}`}
+                        className={`pill ${
+                          submissionVerdictStatus
+                            ? getExecutionStatusPillClass(submissionVerdictStatus)
+                            : 'pill-neutral'
+                        }`}
                       >
-                        {submissionVerdictStatus}
+                        {submissionVerdictStatus ?? session?.status ?? 'SUBMITTED'}
                       </span>
                       <strong>
-                        {submissionPassed
-                          ? 'Submission Passed All Deterministic Gates'
-                          : `Submission Recorded — ${submissionVerdictStatus}`}
+                        {!hasSubmissionVerdict
+                          ? 'Session Submitted — Evaluation summary unavailable'
+                          : submissionPassed
+                            ? 'Submission Passed All Deterministic Gates'
+                            : `Submission Recorded — ${submissionVerdictStatus}`}
                       </strong>
                       <span className="pill pill-neutral">Read-Only Lock</span>
                     </div>
-                    <div className="result-verdict-actions">
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-warning"
-                        onClick={onContinueEditingNewAttempt}
-                      >
-                        Continue Editing (New Attempt)
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-neutral"
-                        onClick={onResetToBaseline}
-                      >
-                        Reset to Baseline
-                      </button>
-                    </div>
+                    {!isLockedOaAssessment && (
+                      <div className="result-verdict-actions">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-warning"
+                          onClick={onContinueEditingNewAttempt}
+                        >
+                          Continue Editing (New Attempt)
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-neutral"
+                          onClick={onResetToBaseline}
+                        >
+                          Reset to Baseline
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="ast-grid">

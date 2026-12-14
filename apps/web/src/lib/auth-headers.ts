@@ -26,7 +26,19 @@ function generateUuidFallback(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  return '11111111-1111-4111-8111-111111111111';
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  const rand = () =>
+    Math.floor(Math.random() * 0x10000)
+      .toString(16)
+      .padStart(4, '0');
+  return `${rand()}${rand()}-${rand()}-4${rand().slice(1)}-${((8 + Math.floor(Math.random() * 4)).toString(16))}${rand().slice(1)}-${rand()}${rand()}${rand()}`;
 }
 
 /**
@@ -64,6 +76,7 @@ export function createDefaultApiClient(config?: WebConfig): FetchCodeForgeApiCli
   return new FetchCodeForgeApiClient({
     baseUrl: cfg.apiBaseUrl,
     timeoutMs: cfg.requestTimeoutMs,
+    executionTimeoutMs: Math.max(cfg.requestTimeoutMs, 45_000),
     getAuthHeaders: () => resolveClientAuthHeaders(cfg.devUserId),
   });
 }

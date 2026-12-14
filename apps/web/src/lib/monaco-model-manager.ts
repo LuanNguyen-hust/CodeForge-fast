@@ -18,6 +18,7 @@ export interface IMonacoTextModel {
 export interface IMonacoEditor {
   getModel(): IMonacoTextModel | null;
   setModel(model: IMonacoTextModel | null): void;
+  getPosition?: () => { lineNumber: number; column: number } | null;
   saveViewState(): unknown;
   restoreViewState(state: unknown): void;
   updateOptions(options: { readOnly?: boolean }): void;
@@ -178,6 +179,16 @@ export class MonacoModelManager {
     });
     this.activePath = filePath;
     return true;
+  }
+
+  saveActiveViewState(editor: IMonacoEditor): void {
+    if (this.activePath && editor.getModel()) {
+      this.viewStates.set(this.activePath, editor.saveViewState());
+    }
+  }
+
+  hasFile(filePath: string): boolean {
+    return this.modifiedModels.has(filePath);
   }
 
   getModifiedModel(filePath: string): IMonacoTextModel | null {

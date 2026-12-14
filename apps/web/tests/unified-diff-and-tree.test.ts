@@ -139,6 +139,28 @@ describe('unified-diff', () => {
     expect(badRes.failedPaths).toEqual(['src/a.py']);
     expect(badRes.files['src/a.py']).toBe('line1\nline2\n');
   });
+
+  it('handles 0-byte file diffs without phantom leading newlines, counts ++/-- lines, and survives malformed patches', () => {
+    const emptyBaseline = [{ path: 'src/__init__.py', content: '' }];
+    const patch = generateUnifiedDiff([
+      { path: 'src/__init__.py', originalContent: '', content: 'x = 1\n' },
+    ]);
+    expect(patch).toContain('@@ -0,0 +1,1 @@');
+
+    const restored = applyUnifiedPatchToBuffers(emptyBaseline, patch);
+    expect(restored.failedPaths).toEqual([]);
+    expect(restored.files['src/__init__.py']).toBe('x = 1\n');
+
+    const cppStats = computeDiffStats([
+      { path: 'src/main.cpp', originalContent: '--count;\n', content: '++count;\n' },
+    ]);
+    expect(cppStats.linesAdded).toBe(1);
+    expect(cppStats.linesRemoved).toBe(1);
+
+    const malformed = applyUnifiedPatchToBuffers(emptyBaseline, 'not a valid patch\n@@ bad @@\n');
+    expect(malformed.failedPaths.length).toBeGreaterThan(0);
+    expect(malformed.files['src/__init__.py']).toBe('');
+  });
 });
 
 describe('buildFileTree', () => {

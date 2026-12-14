@@ -18,20 +18,37 @@ export interface PatchApplicationResult {
   failedPaths: string[];
 }
 
+interface FormattedSingleFileDiff {
+  patchText: string;
+  added: number;
+  removed: number;
+}
+
+const textEncoder = new TextEncoder();
+const MAX_SINGLE_DIFF_CACHE_ENTRIES = 256;
+const singleDiffCache = new Map<string, FormattedSingleFileDiff | null>();
+
 function normalizePath(relPath: string): string {
   return relPath.replace(/^\/+/, '');
 }
 
-function formatSingleFileGitDiff(file: DiffFileInput): {
-  patchText: string;
-  added: number;
-  removed: number;
-} | null {
+function comparePathsCodepoint(a: { path: string }, b: { path: string }): number {
+  if (a.path < b.path) return -1;
+  if (a.path > b.path) return 1;
+  return 0;
+}
+
+function formatSingleFileGitDiff(file: DiffFileInput): FormattedSingleFileDiff | null {
   if (file.originalContent === file.content) {
     return null;
   }
 
   const normPath = normalizePath(file.path);
+  const cacheKey = `${normPath}\0${file.originalContent}\0${file.content}`;
+  if (singleDiffCache.has(cacheKey)) {
+    return singleDiffCache.get(cacheKey) ?? null;
+  }
+
   const parsed = structuredPatch(
     `a/${normPath}`,
     `b/${normPath}`,
@@ -43,6 +60,7 @@ function formatSingleFileGitDiff(file: DiffFileInput): {
   );
 
   if (parsed.hunks.length === 0) {
+    singleDiffCache.set(cacheKey, null);
     return null;
   }
 
@@ -56,42 +74,39 @@ function formatSingleFileGitDiff(file: DiffFileInput): {
   let removed = 0;
 
   for (const hunk of parsed.hunks) {
-    lines.push(
-      `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`
-    );
+    const oldStart = hunk.oldLines === 0 ? Math.max(0, hunk.oldStart - 1) : hunk.oldStart;
+    const newStart = hunk.newLines === 0 ? Math.max(0, hunk.newStart - 1) : hunk.newStart;
+    lines.push(`@@ -${oldStart},${hunk.oldLines} +${newStart},${hunk.newLines} @@`);
     for (const line of hunk.lines) {
       lines.push(line);
-      if (line.startsWith('+') && !line.startsWith('+++')) {
+      if (line.startsWith('+')) {
         added += 1;
-      } else if (line.startsWith('-') && !line.startsWith('---')) {
+      } else if (line.startsWith('-')) {
         removed += 1;
       }
     }
   }
 
-  return {
+  const result: FormattedSingleFileDiff = {
     patchText: `${lines.join('\n')}\n`,
     added,
     removed,
   };
-}
-
-export function generateUnifiedDiff(files: readonly DiffFileInput[]): string {
-  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
-  const chunks: string[] = [];
-
-  for (const file of sorted) {
-    const formatted = formatSingleFileGitDiff(file);
-    if (formatted) {
-      chunks.push(formatted.patchText);
+  if (singleDiffCache.size >= MAX_SINGLE_DIFF_CACHE_ENTRIES) {
+    const oldestKey = singleDiffCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      singleDiffCache.delete(oldestKey);
     }
   }
-
-  return chunks.join('');
+  singleDiffCache.set(cacheKey, result);
+  return result;
 }
 
-export function computeDiffStats(files: readonly DiffFileInput[]): DiffStats {
-  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
+export function generateUnifiedDiffWithStats(files: readonly DiffFileInput[]): {
+  patch: string;
+  stats: DiffStats;
+} {
+  const sorted = [...files].sort(comparePathsCodepoint);
   let modifiedFileCount = 0;
   let linesAdded = 0;
   let linesRemoved = 0;
@@ -107,16 +122,26 @@ export function computeDiffStats(files: readonly DiffFileInput[]): DiffStats {
     }
   }
 
-  const fullPatch = chunks.join('');
-  const patchBytes =
-    fullPatch.length > 0 ? new TextEncoder().encode(fullPatch).byteLength : 0;
+  const patch = chunks.join('');
+  const patchBytes = patch.length > 0 ? textEncoder.encode(patch).byteLength : 0;
 
   return {
-    modifiedFileCount,
-    linesAdded,
-    linesRemoved,
-    patchBytes,
+    patch,
+    stats: {
+      modifiedFileCount,
+      linesAdded,
+      linesRemoved,
+      patchBytes,
+    },
   };
+}
+
+export function generateUnifiedDiff(files: readonly DiffFileInput[]): string {
+  return generateUnifiedDiffWithStats(files).patch;
+}
+
+export function computeDiffStats(files: readonly DiffFileInput[]): DiffStats {
+  return generateUnifiedDiffWithStats(files).stats;
 }
 
 function stripGitDiffPrefix(rawName: string | undefined, prefix: 'a/' | 'b/'): string {
@@ -124,9 +149,10 @@ function stripGitDiffPrefix(rawName: string | undefined, prefix: 'a/' | 'b/'): s
     return '';
   }
   const withoutTimestamp = rawName.split('\t')[0].trim();
-  return withoutTimestamp.startsWith(prefix)
+  const stripped = withoutTimestamp.startsWith(prefix)
     ? withoutTimestamp.slice(prefix.length)
     : withoutTimestamp;
+  return normalizePath(stripped);
 }
 
 export function applyUnifiedPatchToBuffers(
@@ -135,25 +161,35 @@ export function applyUnifiedPatchToBuffers(
 ): PatchApplicationResult {
   const files: Record<string, string> = {};
   for (const file of baselineFiles) {
-    files[file.path] = file.content;
+    files[normalizePath(file.path)] = file.content;
   }
 
   if (gitPatch.trim().length === 0) {
     return { files, failedPaths: [] };
   }
 
-  const parsedPatches = parsePatch(gitPatch);
+  let parsedPatches: ReturnType<typeof parsePatch>;
+  try {
+    parsedPatches = parsePatch(gitPatch);
+  } catch {
+    return { files, failedPaths: ['patch'] };
+  }
+
   const failedPaths: string[] = [];
+  let appliedAnyTarget = false;
 
   for (const filePatch of parsedPatches) {
     const targetPath =
       stripGitDiffPrefix(filePatch.newFileName, 'b/') ||
       stripGitDiffPrefix(filePatch.oldFileName, 'a/');
 
-    if (!targetPath || !(targetPath in files)) {
-      if (targetPath) {
-        failedPaths.push(targetPath);
-      }
+    if (!targetPath) {
+      continue;
+    }
+    appliedAnyTarget = true;
+
+    if (!(targetPath in files)) {
+      failedPaths.push(targetPath);
       continue;
     }
 
@@ -163,6 +199,10 @@ export function applyUnifiedPatchToBuffers(
     } else {
       files[targetPath] = applied;
     }
+  }
+
+  if (!appliedAnyTarget) {
+    failedPaths.push('patch');
   }
 
   return { files, failedPaths };

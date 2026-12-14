@@ -54,9 +54,12 @@ export function WorkspaceShell({
   const [diffSelectedPath, setDiffSelectedPath] = useState<string | null>(null);
   const [inspectedHistoryId, setInspectedHistoryId] = useState<string | null>(null);
   const [dismissedSyncRevision, setDismissedSyncRevision] = useState<number | null>(null);
+  const [dismissedWorkspaceWarning, setDismissedWorkspaceWarning] = useState(false);
   const [oaSecondsRemaining, setOaSecondsRemaining] = useState<number | null>(null);
+  const oaAutoSubmittedRef = useRef<string | null>(null);
   const [attemptRequest, setAttemptRequest] = useState<{
     nonce: number;
+    mode?: SessionMode;
     existingSessionId?: string;
     seedPatch?: string;
     preserveOpenTabs?: string[];
@@ -65,6 +68,21 @@ export function WorkspaceShell({
     nonce: 0,
     existingSessionId: initialSessionId,
   }));
+  const prevNavRef = useRef({ slug, initialSessionId });
+
+  useEffect(() => {
+    if (
+      prevNavRef.current.slug !== slug ||
+      prevNavRef.current.initialSessionId !== initialSessionId
+    ) {
+      prevNavRef.current = { slug, initialSessionId };
+      setDismissedWorkspaceWarning(false);
+      setAttemptRequest((prev) => ({
+        nonce: prev.nonce + 1,
+        existingSessionId: initialSessionId,
+      }));
+    }
+  }, [slug, initialSessionId]);
 
   const sidebarResizingRef = useRef(false);
   const consoleResizingRef = useRef(false);
@@ -83,7 +101,7 @@ export function WorkspaceShell({
   useEffect(() => {
     void actions.openChallengeWorkspace({
       challengeSlug: slug,
-      mode: initialMode,
+      mode: attemptRequest.mode ?? initialMode,
       existingSessionId: attemptRequest.existingSessionId,
       seedPatch: attemptRequest.seedPatch,
       preserveOpenTabs: attemptRequest.preserveOpenTabs,
@@ -93,12 +111,19 @@ export function WorkspaceShell({
 
   // Sync created sessionId into browser URL cleanly for refresh resilience.
   useEffect(() => {
-    if (typeof window === 'undefined' || !state.session?.id) return;
+    if (
+      typeof window === 'undefined' ||
+      state.workspaceStatus !== 'ready' ||
+      state.challenge?.slug !== slug ||
+      !state.session?.id
+    ) {
+      return;
+    }
     const url = new URL(window.location.href);
     url.searchParams.set('mode', state.session.mode);
     url.searchParams.set('sessionId', state.session.id);
     window.history.replaceState(null, '', url.toString());
-  }, [state.session?.id, state.session?.mode]);
+  }, [state.workspaceStatus, state.challenge?.slug, slug, state.session?.id, state.session?.mode]);
 
   // Keep diffSelectedPath aligned when opening a file or resetting.
   useEffect(() => {
@@ -139,14 +164,37 @@ export function WorkspaceShell({
     }
   }, [state.workspaceStatus, state.session, latestHistoryEntry]);
 
-  // Re-open sync warning banner whenever a new patch revision enters error state.
+  // Re-open sync warning banner whenever a new patch revision enters error state, and auto-expand console.
   useEffect(() => {
     if (state.syncStatus !== 'error') {
       setDismissedSyncRevision(null);
+    } else {
+      setConsoleCollapsed(false);
     }
   }, [state.syncStatus, state.patchRevision]);
 
-  // Manage B2B OA countdown timer.
+  // Warn user before leaving tab with unsynced local modifications.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const hasUnsynced =
+      state.workspaceStatus === 'ready' &&
+      state.session?.status === 'ACTIVE' &&
+      (state.syncStatus === 'pending' ||
+        state.syncStatus === 'syncing' ||
+        state.syncStatus === 'error');
+    if (!hasUnsynced) return;
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, [state.workspaceStatus, state.session?.status, state.syncStatus]);
+
+  // Manage B2B OA countdown timer using authoritative server deadline & wall-clock sync.
   useEffect(() => {
     if (
       state.workspaceStatus !== 'ready' ||
@@ -159,26 +207,59 @@ export function WorkspaceShell({
     }
 
     const totalSeconds = getChallengePresentation(state.challenge).estimatedMinutes * 60;
-    const startedMs = Date.parse(state.session.startedAt);
+    const serverNowMs = state.session.serverNow ? Date.parse(state.session.serverNow) : Number.NaN;
+    const clockOffsetMs = Number.isNaN(serverNowMs) ? 0 : serverNowMs - Date.now();
+    const expiresMs = state.session.expiresAt
+      ? Date.parse(state.session.expiresAt)
+      : Date.parse(state.session.startedAt) + totalSeconds * 1000;
+
     const computeRemaining = () => {
-      if (Number.isNaN(startedMs)) return totalSeconds;
-      const elapsedSec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
-      return Math.max(0, totalSeconds - elapsedSec);
+      if (Number.isNaN(expiresMs)) return totalSeconds;
+      return Math.max(0, Math.ceil((expiresMs - (Date.now() + clockOffsetMs)) / 1000));
     };
 
-    setOaSecondsRemaining(computeRemaining());
-    if (state.session.status !== 'ACTIVE') {
+    const sessionId = state.session.id;
+    const updateAndEnforce = () => {
+      const rem = computeRemaining();
+      setOaSecondsRemaining(rem);
+      if (
+        rem === 0 &&
+        state.session?.status === 'ACTIVE' &&
+        state.executionPhase === 'idle' &&
+        oaAutoSubmittedRef.current !== sessionId
+      ) {
+        oaAutoSubmittedRef.current = sessionId;
+        setSubmitModalOpen(false);
+        setConsoleCollapsed(false);
+        void actions.submitSolution();
+      }
+      return rem;
+    };
+
+    const initialRem = updateAndEnforce();
+    if (state.session.status !== 'ACTIVE' || initialRem === 0) {
       return;
     }
 
     const timer = window.setInterval(() => {
-      setOaSecondsRemaining((prev) => (prev === null ? computeRemaining() : Math.max(0, prev - 1)));
+      const rem = updateAndEnforce();
+      if (rem === 0) {
+        window.clearInterval(timer);
+      }
     }, 1000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        updateAndEnforce();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [state.workspaceStatus, state.challenge, state.session]);
+  }, [actions, state.workspaceStatus, state.challenge, state.session, state.executionPhase]);
 
   const handleRunTests = useCallback(() => {
     if (!canRun) return;
@@ -193,8 +274,10 @@ export function WorkspaceShell({
   // Global keyboard shortcuts (Ctrl/Cmd+Enter, Ctrl/Cmd+B, Esc).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && submitModalOpen) {
-        setSubmitModalOpen(false);
+      if (submitModalOpen) {
+        if (e.key === 'Escape') {
+          setSubmitModalOpen(false);
+        }
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -309,6 +392,7 @@ export function WorkspaceShell({
     setConsoleTab('output');
     setAttemptRequest((prev) => ({
       nonce: prev.nonce + 1,
+      mode: 'B2C_TRAIN',
       seedPatch: state.currentPatch,
       preserveOpenTabs: state.openTabs,
       preserveActiveFilePath: state.activeFilePath,
@@ -321,6 +405,7 @@ export function WorkspaceShell({
     setConsoleTab('output');
     setAttemptRequest((prev) => ({
       nonce: prev.nonce + 1,
+      mode: 'B2C_TRAIN',
     }));
   }, [clearSessionIdFromUrl]);
 
@@ -394,6 +479,24 @@ export function WorkspaceShell({
           {(state.workspaceStatus === 'idle' || state.workspaceStatus === 'loading') && (
             <WorkspaceSkeleton />
           )}
+
+          {state.workspaceStatus === 'ready' &&
+            state.workspaceError &&
+            !dismissedWorkspaceWarning && (
+              <div className="alert-banner alert-warning" role="alert" style={{ margin: '8px 12px 0' }}>
+                <div className="alert-content">
+                  <strong>Workspace Notice</strong>
+                  <span>{state.workspaceError}</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-neutral"
+                  onClick={() => setDismissedWorkspaceWarning(true)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
           <div className="ide-body">
             <FileExplorerSidebar

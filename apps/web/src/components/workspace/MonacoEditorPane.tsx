@@ -131,6 +131,7 @@ export function MonacoEditorPane({
 
     return () => {
       cancelled = true;
+      setMonacoReady(false);
       if (codeEditorRef.current) {
         codeEditorRef.current.setModel(null);
         codeEditorRef.current.dispose();
@@ -154,6 +155,14 @@ export function MonacoEditorPane({
     const manager = managerRef.current;
     if (!monacoReady || !manager) return;
 
+    const incomingSet = new Set(fileOrder);
+    if (codeEditorRef.current) {
+      const currentModel = codeEditorRef.current.getModel();
+      if (currentModel && activeFilePath && !incomingSet.has(activeFilePath)) {
+        codeEditorRef.current.setModel(null);
+      }
+    }
+
     manager.syncWorkspaceFiles(
       fileOrder.map((path) => {
         const file = files[path];
@@ -165,7 +174,7 @@ export function MonacoEditorPane({
         };
       })
     );
-  }, [monacoReady, files, fileOrder, canEdit]);
+  }, [monacoReady, files, fileOrder, canEdit, activeFilePath]);
 
   // 3. Apply active Design System Monaco theme.
   useEffect(() => {
@@ -176,6 +185,8 @@ export function MonacoEditorPane({
     );
   }, [monacoReady, theme]);
 
+  const activeFileReadOnly = activeFilePath ? (files[activeFilePath]?.readOnly ?? false) : false;
+
   // 4. Mount and manage Standalone Code Editor when in 'code' mode.
   useEffect(() => {
     const monaco = monacoRef.current;
@@ -184,6 +195,7 @@ export function MonacoEditorPane({
 
     if (editorViewMode !== 'code' || !activeFilePath || !codeHostRef.current) {
       if (codeEditorRef.current) {
+        manager.saveActiveViewState(codeEditorRef.current);
         codeEditorRef.current.setModel(null);
         codeEditorRef.current.dispose();
         codeEditorRef.current = null;
@@ -220,29 +232,18 @@ export function MonacoEditorPane({
 
     if (isFreshMount || editor.getModel() !== manager.getModifiedModel(activeFilePath)) {
       manager.activateFile(editor, activeFilePath);
-      onCursorRef.current(1, 1);
+      const pos = editor.getPosition?.();
+      onCursorRef.current(pos?.lineNumber ?? 1, pos?.column ?? 1);
     }
 
-    const activeFile = files[activeFilePath];
     editor.updateOptions({
-      readOnly: (activeFile?.readOnly ?? false) || !canEdit,
+      readOnly: activeFileReadOnly || !canEdit,
     });
 
     return () => {
       cursorDisposable?.dispose();
     };
-  }, [monacoReady, editorViewMode, activeFilePath, files, canEdit]);
-
-  // Dispose standalone editor when leaving 'code' mode or clearing active file.
-  useEffect(() => {
-    if (editorViewMode !== 'code' || !activeFilePath) {
-      if (codeEditorRef.current) {
-        codeEditorRef.current.setModel(null);
-        codeEditorRef.current.dispose();
-        codeEditorRef.current = null;
-      }
-    }
-  }, [editorViewMode, activeFilePath]);
+  }, [monacoReady, editorViewMode, activeFilePath, activeFileReadOnly, canEdit]);
 
   const effectiveDiffPath =
     diffSelectedPath && files[diffSelectedPath]
