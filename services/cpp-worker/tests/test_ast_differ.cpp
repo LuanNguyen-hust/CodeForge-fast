@@ -351,4 +351,24 @@ TEST_F(AstDifferTest, LanguageRegistrySupportsDefaultsAndCustomLookup) {
     EXPECT_NE(defaults.find_by_language(Language::Cpp), nullptr);
     EXPECT_EQ(defaults.find_by_language(Language::Unknown), nullptr);
     EXPECT_EQ(defaults.detect_by_extension("foo.hh"), Language::Cpp);
+    EXPECT_EQ(defaults.detect_by_extension("foo.INC"), Language::Cpp);
+}
+
+TEST_F(AstDifferTest, PreservesTokenSeparationOnInlineCommentsAndCatchesMacrosAndDeepAst) {
+    const std::string inline_cmt = "int/*c*/x = 1;\n";
+    const std::string stripped = differ_cpp_->strip_comments(inline_cmt);
+    EXPECT_EQ(stripped, "int x = 1;\n");
+
+    const std::string macro_cpp = "#define RUN_SYS system\nint f() { return 0; }\n";
+    AstDiffSummary macro_sum = differ_cpp_->diff_sources("int f() { return 0; }\n", macro_cpp, {"system"});
+    EXPECT_EQ(macro_sum.banned_violations, (std::vector<std::string>{"system"}));
+
+    // Deeply nested expression + large line count must not overflow stack or OOM.
+    std::string deep_expr = "x = 1";
+    for (int i = 0; i < 4000; ++i) {
+        deep_expr += " + 1";
+    }
+    deep_expr += "\n";
+    AstDiffSummary deep_sum = differ_py_->diff_sources("x = 1\n", deep_expr, {});
+    EXPECT_FALSE(deep_sum.sanitized_diff.empty());
 }

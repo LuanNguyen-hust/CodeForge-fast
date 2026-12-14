@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -34,6 +36,15 @@ std::string_view strip_git_prefix(std::string_view path, std::string_view prefix
     return path;
 }
 
+bool has_unsafe_path_chars(std::string_view raw_path) {
+    for (unsigned char ch : raw_path) {
+        if (ch == '"' || ch == '\\' || ch == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool contains_traversal(std::string_view raw_path) {
     if (raw_path.empty()) {
         return false;
@@ -61,18 +72,36 @@ std::string normalize_rel_path(std::string_view raw_path) {
     return norm;
 }
 
+bool matches_banned_rule(std::string_view candidate, std::string_view rule) {
+    if (candidate.empty() || rule.empty()) {
+        return false;
+    }
+    std::string norm_rule = normalize_rel_path(rule);
+    while (!norm_rule.empty() && norm_rule.back() == '/') {
+        norm_rule.pop_back();
+    }
+    if (norm_rule.empty()) {
+        return false;
+    }
+    if (candidate == norm_rule) {
+        return true;
+    }
+    if (candidate.size() > norm_rule.size() &&
+        candidate.starts_with(norm_rule) &&
+        candidate[norm_rule.size()] == '/') {
+        return true;
+    }
+    return false;
+}
+
 bool matches_banned_path(std::string_view raw_path,
                          std::string_view normalized_path,
                          const std::vector<std::string>& banned_paths) {
     if (raw_path.empty() && normalized_path.empty()) {
         return false;
     }
-    for (const auto& prefix : banned_paths) {
-        if (prefix.empty()) {
-            continue;
-        }
-        if ((!raw_path.empty() && raw_path.starts_with(prefix)) ||
-            (!normalized_path.empty() && normalized_path.starts_with(prefix))) {
+    for (const auto& rule : banned_paths) {
+        if (matches_banned_rule(raw_path, rule) || matches_banned_rule(normalized_path, rule)) {
             return true;
         }
     }
@@ -85,6 +114,9 @@ PatchSecurityStatus validate_and_record_path(std::string_view path,
     if (path.empty() || path == "/dev/null") {
         return PatchSecurityStatus::SAFE;
     }
+    if (has_unsafe_path_chars(path)) {
+        return PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+    }
     if (contains_traversal(path)) {
         return PatchSecurityStatus::PATH_TRAVERSAL_DETECTED;
     }
@@ -96,6 +128,43 @@ PatchSecurityStatus validate_and_record_path(std::string_view path,
         touched_set.insert(std::move(normalized));
     }
     return PatchSecurityStatus::SAFE;
+}
+
+std::optional<PatchSecurityStatus> check_git_mode_line(std::string_view line) {
+    static constexpr std::string_view kPrefixes[] = {
+        "new file mode ",
+        "new mode ",
+        "old mode ",
+        "deleted file mode ",
+    };
+    for (std::string_view prefix : kPrefixes) {
+        if (!line.starts_with(prefix)) {
+            continue;
+        }
+        std::string_view mode_sv = line.substr(prefix.size());
+        while (!mode_sv.empty() && (mode_sv.front() == ' ' || mode_sv.front() == '\t')) {
+            mode_sv.remove_prefix(1);
+        }
+        while (!mode_sv.empty() && (mode_sv.back() == ' ' || mode_sv.back() == '\t')) {
+            mode_sv.remove_suffix(1);
+        }
+        if (mode_sv.empty()) {
+            return PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+        }
+        unsigned int mode = 0;
+        auto [ptr, ec] = std::from_chars(mode_sv.data(), mode_sv.data() + mode_sv.size(), mode, 8);
+        if (ec != std::errc() || ptr != mode_sv.data() + mode_sv.size()) {
+            return PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+        }
+        if ((mode & 0170000U) == 0120000U) {
+            return PatchSecurityStatus::SYMLINK_CREATION_BLOCKED;
+        }
+        if (mode != 0100644U && mode != 0100755U) {
+            return PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+        }
+        return PatchSecurityStatus::SAFE;
+    }
+    return std::nullopt;
 }
 
 struct HunkRemaining {
@@ -130,12 +199,13 @@ bool parse_hunk_header(std::string_view line, HunkRemaining& hunk) {
             return 1;
         }
         std::string_view count_sv = spec.substr(comma + 1);
+        if (count_sv.empty()) {
+            return 0;
+        }
         long val = 0;
-        for (char c : count_sv) {
-            if (c < '0' || c > '9') {
-                return 0;
-            }
-            val = val * 10 + (c - '0');
+        auto [ptr, ec] = std::from_chars(count_sv.data(), count_sv.data() + count_sv.size(), val, 10);
+        if (ec != std::errc() || ptr != count_sv.data() + count_sv.size() || val < 0) {
+            return 0;
         }
         return val;
     };
@@ -189,29 +259,43 @@ PatchAnalysis analyze_unified_patch(std::string_view patch,
             continue;
         }
 
-        if (line == "new file mode 120000" || line == "new mode 120000") {
-            analysis.status = PatchSecurityStatus::SYMLINK_CREATION_BLOCKED;
+        if (line == "GIT binary patch" || line.starts_with("Binary files ")) {
+            analysis.status = PatchSecurityStatus::MALFORMED_DIFF_HEADER;
             return analysis;
+        }
+
+        if (auto mode_status = check_git_mode_line(line); mode_status.has_value()) {
+            if (*mode_status != PatchSecurityStatus::SAFE) {
+                analysis.status = *mode_status;
+                return analysis;
+            }
+            continue;
         }
 
         if (line.starts_with("diff --git ")) {
             std::string_view rem = line.substr(11);
-            size_t space_pos = rem.find(' ');
-            if (space_pos == std::string_view::npos) {
+            if (has_unsafe_path_chars(rem)) {
                 analysis.status = PatchSecurityStatus::MALFORMED_DIFF_HEADER;
                 return analysis;
             }
-            std::string_view old_f = rem.substr(0, space_pos);
-            std::string_view new_f = rem.substr(space_pos + 1);
-            while (!new_f.empty() && new_f.front() == ' ') {
-                new_f.remove_prefix(1);
+            if (!rem.starts_with("a/")) {
+                analysis.status = PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+                return analysis;
+            }
+            size_t b_sep = rem.find(" b/", 2);
+            if (b_sep == std::string_view::npos) {
+                analysis.status = PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+                return analysis;
+            }
+            std::string_view old_f = rem.substr(2, b_sep - 2);
+            std::string_view new_f = rem.substr(b_sep + 3);
+            while (!old_f.empty() && old_f.back() == ' ') {
+                old_f.remove_suffix(1);
             }
             if (old_f.empty() || new_f.empty()) {
                 analysis.status = PatchSecurityStatus::MALFORMED_DIFF_HEADER;
                 return analysis;
             }
-            old_f = strip_git_prefix(old_f, "a/");
-            new_f = strip_git_prefix(new_f, "b/");
 
             if (auto st = validate_and_record_path(old_f, banned_paths, touched_set);
                 st != PatchSecurityStatus::SAFE) {
@@ -233,7 +317,15 @@ PatchAnalysis analyze_unified_patch(std::string_view patch,
             if (tab_pos != std::string_view::npos) {
                 p = p.substr(0, tab_pos);
             }
+            if (has_unsafe_path_chars(p)) {
+                return PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+            }
             if (p != "/dev/null" && !git_strip.empty()) {
+                if (!p.starts_with(git_strip)) {
+                    // Reject arbitrary non-a/ non-b/ -p1 prefixes unless absolute/traversal triggers first.
+                    return contains_traversal(p) ? PatchSecurityStatus::PATH_TRAVERSAL_DETECTED
+                                                 : PatchSecurityStatus::MALFORMED_DIFF_HEADER;
+                }
                 p = strip_git_prefix(p, git_strip);
             }
             return validate_and_record_path(p, banned_paths, touched_set);

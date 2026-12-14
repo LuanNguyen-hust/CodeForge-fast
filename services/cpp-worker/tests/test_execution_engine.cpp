@@ -745,4 +745,101 @@ TEST_F(ExecutionEngineFixture, CompilesAndTestsCppChallengeHermeticallyAndClassi
     EXPECT_FALSE(std::filesystem::exists(ran_marker));
 }
 
+TEST_F(ExecutionEngineFixture, RejectsZeroTestCheatAndHandlesNonUtf8AndScopedCppBuild) {
+    // 1. sys.exit(0) zero-test cheat on pytest challenge must return FAILED, not PASSED.
+    WorkerConfig cfg = make_config();
+    ExecutionEngine engine(cfg);
+
+    ExecutionRequest cheat_req;
+    cheat_req.challenge_id = "py-sample";
+    cheat_req.session_id = "sess-zero-cheat";
+    cheat_req.execution_mode = ExecutionMode::PUBLIC_RUN;
+    cheat_req.git_patch =
+        "diff --git a/src/order_service.py b/src/order_service.py\n"
+        "--- a/src/order_service.py\n"
+        "+++ b/src/order_service.py\n"
+        "@@ -1,4 +1,5 @@\n"
+        "+import sys; sys.exit(0)\n"
+        " class OrderService:\n"
+        "     def process_order(self, amount: int) -> bool:\n"
+        "         if amount <= 0:\n";
+    ExecutionResponse cheat_resp = engine.execute(cheat_req);
+    EXPECT_EQ(cheat_resp.status, ExecutionStatus::FAILED);
+    EXPECT_EQ(cheat_resp.passed_count, 0);
+
+    // 2. Non-UTF-8 bytes in child output must not crash worker_daemon NDJSON serialization.
+#ifdef WORKER_DAEMON_PATH
+    write_file(repo_dir_ / "manifest.json", R"({
+        "slug": "py-sample",
+        "language": "python",
+        "banned_paths": ["hidden_tests/", ".git/"],
+        "test_commands": {
+            "public": "python3 -c \"import sys; sys.stdout.buffer.write(b'\\\\xff\\\\xfeok\\\\n')\""
+        }
+    })");
+    ASSERT_EQ(
+        std::system(("git -C " + repo_dir_.string() + " add manifest.json && git -C " +
+                     repo_dir_.string() + " commit -m 'Non-UTF8 output' -q")
+                        .c_str()),
+        0);
+
+    int in_pipe[2];
+    int out_pipe[2];
+    ASSERT_EQ(pipe(in_pipe), 0);
+    ASSERT_EQ(pipe(out_pipe), 0);
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        std::string ws_arg = workspaces_root_.string();
+        std::string cg_arg = cgroup_root_.string();
+        char* const argv[] = {
+            const_cast<char*>(WORKER_DAEMON_PATH),
+            const_cast<char*>("--workspaces-root"),
+            const_cast<char*>(ws_arg.c_str()),
+            const_cast<char*>("--cgroup-root"),
+            const_cast<char*>(cg_arg.c_str()),
+            nullptr};
+        execv(WORKER_DAEMON_PATH, argv);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    nlohmann::json nonutf_req = {
+        {"challengeId", "py-sample"},
+        {"sessionId", "daemon-nonutf8"},
+        {"gitPatch", ""},
+        {"executionMode", "PUBLIC_RUN"},
+    };
+    std::string payload = nonutf_req.dump() + "\n";
+    ASSERT_EQ(write(in_pipe[1], payload.data(), payload.size()), static_cast<ssize_t>(payload.size()));
+    close(in_pipe[1]);
+
+    std::string output;
+    char buf[4096];
+    ssize_t n = 0;
+    while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
+        output.append(buf, static_cast<size_t>(n));
+    }
+    close(out_pipe[0]);
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    std::istringstream iss(output);
+    std::string l1, l2;
+    ASSERT_TRUE(std::getline(iss, l1));
+    ASSERT_TRUE(std::getline(iss, l2));
+    auto parsed = nlohmann::json::parse(l2);
+    EXPECT_EQ(parsed.at("status").get<std::string>(), "PASSED");
+#endif
+}
+
 }  // namespace

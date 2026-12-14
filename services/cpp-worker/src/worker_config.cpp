@@ -136,7 +136,20 @@ WorkerConfig WorkerConfig::from_env_and_args(int argc,
     if (auto v = get_env("CODEFORGE_BANNED_PATHS")) {
         auto list = split_csv(*v);
         if (!list.empty()) {
-            cfg.global_banned_paths = std::move(list);
+            std::vector<std::string> merged;
+            auto add_unique = [&](const std::string& item) {
+                if (std::find(merged.begin(), merged.end(), item) == merged.end()) {
+                    merged.push_back(item);
+                }
+            };
+            // Never allow CODEFORGE_BANNED_PATHS to unban baseline sandbox paths.
+            for (const auto& base : cfg.global_banned_paths) {
+                add_unique(base);
+            }
+            for (const auto& custom : list) {
+                add_unique(custom);
+            }
+            cfg.global_banned_paths = std::move(merged);
         }
     }
     if (auto v = get_env("CODEFORGE_BANNED_SYMBOLS")) {
@@ -166,6 +179,20 @@ WorkerConfig WorkerConfig::from_env_and_args(int argc,
             }
         }
     }
+
+    // Operator-configured default_limits raise the ceiling so env vars aren't silently crushed.
+    cfg.max_allowed_limits.max_memory_bytes =
+        std::max(cfg.max_allowed_limits.max_memory_bytes, cfg.default_limits.max_memory_bytes);
+    cfg.max_allowed_limits.cpu_max_quota_us =
+        std::max(cfg.max_allowed_limits.cpu_max_quota_us, cfg.default_limits.cpu_max_quota_us);
+    cfg.max_allowed_limits.cpu_period_us =
+        std::max(cfg.max_allowed_limits.cpu_period_us, cfg.default_limits.cpu_period_us);
+    cfg.max_allowed_limits.max_pids =
+        std::max(cfg.max_allowed_limits.max_pids, cfg.default_limits.max_pids);
+    cfg.max_allowed_limits.timeout_ms =
+        std::max(cfg.max_allowed_limits.timeout_ms, cfg.default_limits.timeout_ms);
+    cfg.max_allowed_limits.max_output_bytes =
+        std::max(cfg.max_allowed_limits.max_output_bytes, cfg.default_limits.max_output_bytes);
 
     return cfg;
 }

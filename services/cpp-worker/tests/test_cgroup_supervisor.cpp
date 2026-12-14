@@ -73,7 +73,8 @@ TEST_F(CgroupSupervisorFixture, CapturesStderrOutput) {
     auto result = supervisor.execute({"sh", "-c", "echo standard error message >&2"});
 
     EXPECT_EQ(result.exit_code, 0);
-    EXPECT_EQ(result.stdout_data, "standard error message\n");
+    EXPECT_TRUE(result.stdout_data.empty());
+    EXPECT_EQ(result.stderr_data, "standard error message\n");
 }
 
 TEST_F(CgroupSupervisorFixture, PropagatesExitCode) {
@@ -203,6 +204,33 @@ TEST_F(CgroupSupervisorFixture, PropagatesEnvironmentOverridesToChild) {
     auto result = supervisor.execute({"sh", "-c", "printf '%s' \"$CF_TEST_TOKEN\""});
     EXPECT_EQ(result.exit_code, 0);
     EXPECT_EQ(result.stdout_data, "hello_env_42");
+}
+
+TEST_F(CgroupSupervisorFixture, EnforcesTimeoutEvenWhenChildClosesStdoutAndStderr) {
+    codeforge::ResourceLimits limits;
+    limits.timeout_ms = std::chrono::milliseconds(150);
+
+    codeforge::CgroupSupervisor supervisor(test_session_id_, limits, mock_cgroup_root_);
+    auto start = std::chrono::steady_clock::now();
+    auto result = supervisor.execute(
+        {"python3", "-c", "import os, time; os.close(1); os.close(2); time.sleep(5)"});
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+
+    EXPECT_TRUE(result.timed_out);
+    EXPECT_LT(elapsed, 1500);
+}
+
+TEST_F(CgroupSupervisorFixture, HeadTailCapturePreservesTrailingTestSummary) {
+    codeforge::CgroupSupervisor supervisor(test_session_id_, {}, mock_cgroup_root_);
+    auto result = supervisor.execute(
+        {"python3", "-c", "print('X' * 100000); print('=== 5 passed in 0.02s ===')"});
+
+    EXPECT_EQ(result.exit_code, 0);
+    EXPECT_TRUE(result.output_truncated);
+    EXPECT_EQ(result.stdout_data.size(), codeforge::MAX_OUTPUT_CAPTURE_BYTES);
+    EXPECT_NE(result.stdout_data.find("=== 5 passed in 0.02s ==="), std::string::npos);
 }
 
 } // namespace

@@ -63,21 +63,22 @@ RUN for dir in /workspaces/*/; do \
       git commit -q -m "Baseline challenge state"; \
       if [ -f pyproject.toml ]; then \
         uv venv .venv; \
-        (uv sync --frozen || uv sync); \
+        uv sync --frozen; \
       fi; \
       chown -R "${WORKER_UID}:${WORKER_GID}" "$dir"; \
       if [ -d .venv ]; then \
         chown -R "0:${WORKER_GID}" .venv; \
         chmod -R a-w .venv; \
       fi; \
-    done
+    done && rm -rf /root/.cache/uv
 
 ENV CODEFORGE_WORKSPACES_ROOT=/workspaces \
     CODEFORGE_CGROUP_ROOT=/sys/fs/cgroup/codeforge \
     CODEFORGE_WORKER_NAME=codeforge_cpp20 \
-    CODEFORGE_TIMEOUT_MS=20000 \
+    CODEFORGE_TIMEOUT_MS=25000 \
     CODEFORGE_MAX_MEMORY_BYTES=536870912 \
     CODEFORGE_MAX_PIDS=96 \
+    CODEFORGE_MASK_HIDDEN_OUTPUT=true \
     UV_OFFLINE=1 \
     UV_NO_SYNC=1 \
     UV_CACHE_DIR=/tmp/uv-cache \

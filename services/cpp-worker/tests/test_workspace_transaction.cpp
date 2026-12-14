@@ -191,4 +191,56 @@ TEST_F(WorkspaceTransactionFixture, TracksTouchedFilesForSafePatch) {
     EXPECT_EQ(tx.get_touched_files(), expected);
 }
 
+TEST_F(WorkspaceTransactionFixture, RevertsHeadCommitAndCleansIgnoredBytecodeAndNestedGit) {
+    std::filesystem::create_directories(temp_dir_ / ".venv" / "bin");
+    {
+        std::ofstream venv_file(temp_dir_ / ".venv" / "bin" / "pytest");
+        venv_file << "keep-me";
+    }
+    {
+        std::ofstream gi(temp_dir_ / ".gitignore");
+        gi << ".venv/\n__pycache__/\n";
+    }
+    ASSERT_EQ(
+        std::system(("git -C " + temp_dir_.string() +
+                     " add .gitignore && git -C " + temp_dir_.string() +
+                     " commit -m 'Add gitignore' -q")
+                        .c_str()),
+        0);
+
+    std::filesystem::path pycache_file = temp_dir_ / "src" / "__pycache__" / "poison.pyc";
+    std::filesystem::path nested_git = temp_dir_ / "evil_sub" / ".git";
+
+    {
+        codeforge::WorkspaceTransaction tx(temp_dir_, "", {"hidden_tests/"});
+        EXPECT_TRUE(tx.is_applied());
+
+        // Simulate candidate running git commit to poison HEAD + writing ignored pycache + nested .git
+        std::ofstream ofs(temp_dir_ / "src" / "solution.cpp");
+        ofs << "int solve() { return 999; }\n";
+        ofs.close();
+        ASSERT_EQ(
+            std::system(("git -C " + temp_dir_.string() +
+                         " add src/solution.cpp && git -C " + temp_dir_.string() +
+                         " commit -m 'Poison HEAD' -q")
+                            .c_str()),
+            0);
+
+        std::filesystem::create_directories(pycache_file.parent_path());
+        std::ofstream pyc(pycache_file);
+        pyc << "stale-bytecode";
+
+        std::filesystem::create_directories(nested_git);
+        std::ofstream ng(nested_git / "HEAD");
+        ng << "ref: refs/heads/main\n";
+
+        EXPECT_TRUE(tx.rollback());
+    }
+
+    EXPECT_NE(read_file(temp_dir_ / "src" / "solution.cpp").find("return 0;"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(pycache_file));
+    EXPECT_FALSE(std::filesystem::exists(temp_dir_ / "evil_sub"));
+    EXPECT_TRUE(std::filesystem::exists(temp_dir_ / ".venv" / "bin" / "pytest"));
+}
+
 }  // namespace

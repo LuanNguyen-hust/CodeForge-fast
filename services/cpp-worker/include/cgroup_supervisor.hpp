@@ -66,12 +66,20 @@ private:
     bool write_cgroup_file(const std::string& filename, const std::string& value);
 
     void execute_child(
-        int pipefd[2],
+        int stdout_pipe[2],
+        int stderr_pipe[2],
+        int exec_err_pipe[2],
         const std::vector<std::string>& command,
         const std::filesystem::path& working_directory
     );
-    void drain_output(int read_fd, pid_t pid, ExecutionResult& result);
-    void collect_telemetry(pid_t pid, ExecutionResult& result);
+    void drain_output_and_wait(
+        int stdout_fd,
+        int stderr_fd,
+        int exec_err_fd,
+        pid_t pid,
+        ExecutionResult& result
+    );
+    void collect_telemetry(pid_t pid, bool child_already_reaped, ExecutionResult& result);
 };
 
 } // namespace codeforge

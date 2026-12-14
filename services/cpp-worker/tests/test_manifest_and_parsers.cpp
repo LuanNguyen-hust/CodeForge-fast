@@ -299,4 +299,33 @@ TEST(TestOutputParserTest, RegistryAllowsCustomParserRegistration) {
     EXPECT_EQ(c.failed, 1);
 }
 
+TEST(TestOutputParserTest, RejectsIntegerOverflowAndIgnoresNonDurationLines) {
+    PytestOutputParser py_parser;
+    TestCounts overflow = py_parser.parse("=== 3000000000 passed in 0.01s ===");
+    EXPECT_FALSE(overflow.parsed);
+
+    TestCounts non_summary = py_parser.parse("0 passed in queue");
+    EXPECT_FALSE(non_summary.parsed);
+}
+
+TEST(WorkerConfigTest, MasksHiddenOutputByDefaultAndUnionsBannedPaths) {
+    WorkerConfig defaults;
+    EXPECT_TRUE(defaults.mask_hidden_output);
+
+    std::map<std::string, std::string> env = {
+        {"CODEFORGE_BANNED_PATHS", "custom_secret/"},
+        {"CODEFORGE_TIMEOUT_MS", "45000"},
+    };
+    auto getter = [&](const char* key) -> std::optional<std::string> {
+        auto it = env.find(key);
+        return it == env.end() ? std::nullopt : std::optional<std::string>(it->second);
+    };
+    WorkerConfig cfg = WorkerConfig::from_env_and_args(0, nullptr, getter);
+    EXPECT_EQ(cfg.global_banned_paths,
+              (std::vector<std::string>{".git/", ".venv/", "custom_secret/"}));
+    ResourceLimits req;
+    req.timeout_ms = std::chrono::milliseconds(40000);
+    EXPECT_EQ(cfg.clamp_limits(req).timeout_ms.count(), 40000);
+}
+
 }  // namespace

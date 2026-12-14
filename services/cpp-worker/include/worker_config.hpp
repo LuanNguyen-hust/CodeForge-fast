@@ -28,7 +28,7 @@ struct WorkerConfig {
         {}};
     std::vector<std::string> global_banned_paths{".git/", ".venv/"};
     std::vector<std::string> global_banned_symbols{};
-    bool mask_hidden_output{false};
+    bool mask_hidden_output{true};
 
     [[nodiscard]] static WorkerConfig from_env_and_args(
         int argc,

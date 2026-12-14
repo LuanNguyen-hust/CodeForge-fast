@@ -19,9 +19,12 @@
 namespace codeforge {
 namespace {
 
+constexpr size_t kMaxSanitizedDiffOutputBytes = 64 * 1024;
+
 std::vector<std::string> merge_unique(const std::vector<std::string>& a,
                                       const std::vector<std::string>& b,
-                                      const std::vector<std::string>& c) {
+                                      const std::vector<std::string>& c,
+                                      const std::vector<std::string>& d) {
     std::set<std::string> seen;
     std::vector<std::string> out;
     auto add_all = [&](const std::vector<std::string>& src) {
@@ -34,7 +37,30 @@ std::vector<std::string> merge_unique(const std::vector<std::string>& a,
     add_all(a);
     add_all(b);
     add_all(c);
+    add_all(d);
     return out;
+}
+
+std::vector<std::string> scope_build_command_for_mode(std::vector<std::string> cmd,
+                                                      ExecutionMode mode) {
+    if (mode != ExecutionMode::PUBLIC_RUN || cmd.size() < 3) {
+        return cmd;
+    }
+    const std::filesystem::path exe(cmd[0]);
+    if (exe.filename() == "cmake" && cmd[1] == "--build") {
+        bool has_target = false;
+        for (const auto& arg : cmd) {
+            if (arg == "--target" || arg == "-t" || arg.starts_with("--target=")) {
+                has_target = true;
+                break;
+            }
+        }
+        if (!has_target) {
+            cmd.push_back("--target");
+            cmd.push_back("public_tests");
+        }
+    }
+    return cmd;
 }
 
 std::optional<std::string> read_file_contents(const std::filesystem::path& path) {
@@ -99,6 +125,13 @@ ExecutionStatus classify_status(int exit_code,
                                 bool timed_out,
                                 bool oom_killed,
                                 int failed_count,
+                                bool is_python_pytest,
+                                bool require_parsed_tests,
+                                bool pub_parsed,
+                                int pub_passed,
+                                bool hidden_ran,
+                                bool hid_parsed,
+                                int hid_passed,
                                 std::string_view combined_raw_output) {
     if (oom_killed) {
         return ExecutionStatus::MEMORY_LIMIT_EXCEEDED;
@@ -113,9 +146,17 @@ ExecutionStatus classify_status(int exit_code,
         return ExecutionStatus::RUNTIME_ERROR;
     }
     if (exit_code == 0) {
+        if (require_parsed_tests) {
+            if (!pub_parsed || pub_passed <= 0 || failed_count > 0) {
+                return ExecutionStatus::FAILED;
+            }
+            if (hidden_ran && (!hid_parsed || hid_passed <= 0)) {
+                return ExecutionStatus::FAILED;
+            }
+        }
         return ExecutionStatus::PASSED;
     }
-    if (exit_code == 2 &&
+    if (is_python_pytest && exit_code == 2 &&
         (failed_count == 0 ||
          combined_raw_output.find("SyntaxError") != std::string_view::npos ||
          combined_raw_output.find("IndentationError") != std::string_view::npos)) {
@@ -175,10 +216,18 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
         return resp;
     }
 
-    const std::vector<std::string> merged_banned_paths =
-        merge_unique(config_.global_banned_paths, manifest->banned_paths, request.banned_paths);
+    static const std::vector<std::string> kMandatorySecurityBannedPaths = {
+        ".git/",
+        ".venv/",
+        "manifest.json",
+        "conftest.py",
+        "pytest.ini",
+        "setup.cfg",
+    };
+    const std::vector<std::string> merged_banned_paths = merge_unique(
+        kMandatorySecurityBannedPaths, config_.global_banned_paths, manifest->banned_paths, request.banned_paths);
     const std::vector<std::string> merged_banned_symbols =
-        merge_unique(config_.global_banned_symbols, manifest->banned_symbols, request.banned_symbols);
+        merge_unique({}, config_.global_banned_symbols, manifest->banned_symbols, request.banned_symbols);
 
     ResourceLimits requested_limits = config_.default_limits;
     if (manifest->timeout_ms.has_value()) {
@@ -247,10 +296,14 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
     std::set<std::string> mod_funcs;
     std::set<std::string> mod_classes;
     std::set<std::string> banned_hits;
-    std::ostringstream sanitized_diff_stream;
+    std::string sanitized_diff_acc;
+    bool sanitized_truncated = false;
 
+    AstDiffer differ(Language::Unknown, languages_);
     for (const auto& [rel_path, lang_and_old] : pre_sources) {
-        AstDiffer differ(lang_and_old.first, languages_);
+        if (differ.get_language() != lang_and_old.first) {
+            differ.set_language(lang_and_old.first);
+        }
         std::string new_src = read_file_contents(repo_canon / rel_path).value_or("");
         AstDiffSummary file_ast =
             differ.diff_sources(lang_and_old.second, new_src, merged_banned_symbols);
@@ -261,17 +314,30 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
         agg_ast.complexity_delta += file_ast.complexity_delta;
         agg_ast.loc_delta += file_ast.loc_delta;
 
-        if (!file_ast.sanitized_diff.empty()) {
-            sanitized_diff_stream << "--- a/" << rel_path << '\n'
-                                  << "+++ b/" << rel_path << '\n'
-                                  << file_ast.sanitized_diff;
+        if (!file_ast.sanitized_diff.empty() && !sanitized_truncated) {
+            std::string header = "--- a/" + rel_path + "\n+++ b/" + rel_path + "\n";
+            if (sanitized_diff_acc.size() + header.size() + file_ast.sanitized_diff.size() <=
+                kMaxSanitizedDiffOutputBytes) {
+                sanitized_diff_acc.append(header);
+                sanitized_diff_acc.append(file_ast.sanitized_diff);
+            } else {
+                const size_t avail = kMaxSanitizedDiffOutputBytes > sanitized_diff_acc.size()
+                                         ? (kMaxSanitizedDiffOutputBytes - sanitized_diff_acc.size())
+                                         : 0;
+                std::string chunk = header + file_ast.sanitized_diff;
+                if (avail > 0) {
+                    sanitized_diff_acc.append(chunk, 0, std::min(avail, chunk.size()));
+                }
+                sanitized_diff_acc.append("\n... [sanitizedDiff truncated]\n");
+                sanitized_truncated = true;
+            }
         }
     }
 
     agg_ast.modified_functions.assign(mod_funcs.begin(), mod_funcs.end());
     agg_ast.modified_classes.assign(mod_classes.begin(), mod_classes.end());
     agg_ast.banned_violations.assign(banned_hits.begin(), banned_hits.end());
-    agg_ast.sanitized_diff = sanitized_diff_stream.str();
+    agg_ast.sanitized_diff = std::move(sanitized_diff_acc);
 
     if (!agg_ast.banned_violations.empty()) {
         resp.status = ExecutionStatus::AST_VIOLATION;
@@ -316,16 +382,19 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
             resp.peak_memory_kb = max_peak_bytes / 1024ULL;
             resp.cpu_time_us = total_cpu_us;
             resp.ast_summary = std::move(agg_ast);
+            (void)tx.rollback();
             return resp;
         }
 
         ResourceLimits build_limits = limits;
         build_limits.timeout_ms = limits.timeout_ms - elapsed;
+        const std::vector<std::string> scoped_build_cmd =
+            scope_build_command_for_mode(manifest->build_commands[idx], request.execution_mode);
         ExecutionResult build_res;
         {
             CgroupSupervisor build_sup(
                 cgroup_leaf_base + "_bld_" + std::to_string(idx), build_limits, config_.cgroup_root);
-            build_res = build_sup.execute(manifest->build_commands[idx], repo_canon);
+            build_res = build_sup.execute(scoped_build_cmd, repo_canon);
         }
 
         max_peak_bytes = std::max(max_peak_bytes, build_res.peak_memory_bytes);
@@ -356,6 +425,9 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
             resp.peak_memory_kb = max_peak_bytes / 1024ULL;
             resp.cpu_time_us = total_cpu_us;
             resp.ast_summary = std::move(agg_ast);
+            if (!tx.rollback()) {
+                resp.status = ExecutionStatus::SERVER_FAILURE;
+            }
             return resp;
         }
     }
@@ -371,6 +443,9 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
         resp.peak_memory_kb = max_peak_bytes / 1024ULL;
         resp.cpu_time_us = total_cpu_us;
         resp.ast_summary = std::move(agg_ast);
+        if (!tx.rollback()) {
+            resp.status = ExecutionStatus::SERVER_FAILURE;
+        }
         return resp;
     }
 
@@ -387,6 +462,8 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
     int public_failed = pub_counts.failed;
     int hidden_passed = 0;
     int hidden_failed = 0;
+    bool hidden_ran = false;
+    TestCounts hid_counts;
     max_peak_bytes = std::max(max_peak_bytes, pub_res.peak_memory_bytes);
     total_cpu_us += pub_res.user_cpu_us + pub_res.system_cpu_us;
     bool any_oom = pub_res.oom_killed;
@@ -414,6 +491,7 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
             any_timeout = true;
             final_exit_code = 137;
         } else {
+            hidden_ran = true;
             ResourceLimits hidden_limits = limits;
             hidden_limits.timeout_ms = limits.timeout_ms - elapsed;
             ExecutionResult hid_res;
@@ -423,7 +501,7 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
                 hid_res = hid_sup.execute(manifest->hidden_command, repo_canon);
             }
 
-            const TestCounts hid_counts = parse_counts(hid_res);
+            hid_counts = parse_counts(hid_res);
             hidden_passed = hid_counts.passed;
             hidden_failed = hid_counts.failed;
             max_peak_bytes = std::max(max_peak_bytes, hid_res.peak_memory_bytes);
@@ -467,9 +545,24 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
 
     const int total_passed = public_passed + hidden_passed;
     const int total_failed = public_failed + hidden_failed;
+    const bool require_parsed_tests =
+        manifest->test_runner == "pytest" || manifest->test_runner == "gtest";
+    const bool is_python_pytest =
+        manifest->language == "python" || manifest->test_runner == "pytest";
 
     resp.status = classify_status(
-        final_exit_code, any_timeout, any_oom, total_failed, combined_raw_output);
+        final_exit_code,
+        any_timeout,
+        any_oom,
+        total_failed,
+        is_python_pytest,
+        require_parsed_tests,
+        pub_counts.parsed,
+        public_passed,
+        hidden_ran,
+        hid_counts.parsed,
+        hidden_passed,
+        combined_raw_output);
     resp.exit_code = final_exit_code;
     resp.stdout_data = std::move(combined_stdout);
     resp.stderr_data = std::move(combined_stderr);
@@ -483,6 +576,14 @@ ExecutionResponse ExecutionEngine::execute(const ExecutionRequest& request) {
     resp.hidden_passed_count = hidden_passed;
     resp.hidden_failed_count = hidden_failed;
     resp.ast_summary = std::move(agg_ast);
+
+    if (!tx.rollback()) {
+        resp.status = ExecutionStatus::SERVER_FAILURE;
+        if (!resp.stderr_data.empty()) {
+            resp.stderr_data.push_back('\n');
+        }
+        resp.stderr_data.append("Workspace rollback failed");
+    }
     return resp;
 }
 

@@ -1,6 +1,7 @@
 #include "test_output_parser.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,12 +36,31 @@ std::optional<int> parse_leading_int(std::string_view sv) {
     if (i >= sv.size() || !std::isdigit(static_cast<unsigned char>(sv[i]))) {
         return std::nullopt;
     }
-    int val = 0;
+    size_t start = i;
     while (i < sv.size() && std::isdigit(static_cast<unsigned char>(sv[i]))) {
-        val = val * 10 + (sv[i] - '0');
         ++i;
     }
+    int val = 0;
+    auto [ptr, ec] = std::from_chars(sv.data() + start, sv.data() + i, val, 10);
+    if (ec != std::errc() || ptr != sv.data() + i || val < 0 || val > 1'000'000) {
+        return std::nullopt;
+    }
     return val;
+}
+
+bool has_pytest_duration_suffix(std::string_view line) {
+    size_t pos = line.rfind(" in ");
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    size_t i = pos + 4;
+    if (i >= line.size() || !std::isdigit(static_cast<unsigned char>(line[i]))) {
+        return false;
+    }
+    while (i < line.size() && (std::isdigit(static_cast<unsigned char>(line[i])) || line[i] == '.')) {
+        ++i;
+    }
+    return i < line.size() && line[i] == 's';
 }
 
 std::optional<int> find_count_before_keyword(std::string_view line, std::string_view keyword) {
@@ -90,7 +110,7 @@ TestCounts PytestOutputParser::parse(std::string_view output) const {
     auto lines = split_lines_sv(output);
     for (size_t i = lines.size(); i-- > 0;) {
         std::string_view line = lines[i];
-        if (line.find(" in ") == std::string_view::npos) {
+        if (!has_pytest_duration_suffix(line)) {
             continue;
         }
         auto passed = find_count_before_keyword(line, "passed");

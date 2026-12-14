@@ -1,5 +1,8 @@
 #include "language_spec.hpp"
 
+#include <algorithm>
+#include <cctype>
+
 extern "C" {
 const TSLanguage* tree_sitter_python();
 const TSLanguage* tree_sitter_cpp();
@@ -23,7 +26,10 @@ const LanguageSpec* LanguageRegistry::find_by_language(Language lang) const noex
 }
 
 Language LanguageRegistry::detect_by_extension(const std::filesystem::path& file_path) const {
-    const std::string ext = file_path.extension().string();
+    std::string ext = file_path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
     auto it = ext_to_lang_.find(ext);
     if (it == ext_to_lang_.end()) {
         return Language::Unknown;
@@ -63,7 +69,8 @@ const LanguageRegistry& LanguageRegistry::defaults() {
         cpp_spec.language = Language::Cpp;
         cpp_spec.name = "cpp";
         cpp_spec.scope_separator = "::";
-        cpp_spec.extensions = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".hh", ".hxx"};
+        cpp_spec.extensions = {
+            ".cpp", ".cc", ".cxx", ".c", ".hpp", ".h", ".hh", ".hxx", ".inl", ".ipp", ".tpp", ".inc"};
         cpp_spec.grammar_fn = tree_sitter_cpp;
         cpp_spec.function_node_types = {"function_definition"};
         cpp_spec.class_node_types = {"class_specifier", "struct_specifier"};

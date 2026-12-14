@@ -103,25 +103,51 @@ bool is_first_non_comment_docstring(TSNode parent,
     return false;
 }
 
-void collect_ignored_spans(TSNode node,
+constexpr size_t kMaxAstDepth = 2048;
+constexpr size_t kMaxAstNodes = 500000;
+constexpr size_t kMaxDpMatrixCells = 1000000;
+constexpr size_t kMaxSanitizedDiffBytes = 64 * 1024;
+
+bool is_ident_char(char c) {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) || uc == '_';
+}
+
+void collect_ignored_spans(TSNode root,
                            const LanguageSpec& spec,
                            std::vector<ByteSpan>& spans) {
-    if (ts_node_is_null(node)) {
+    if (ts_node_is_null(root)) {
         return;
     }
-    std::string_view type = node_type(node);
-    if (spec.comment_node_types.count(std::string(type)) > 0) {
-        spans.push_back({ts_node_start_byte(node), ts_node_end_byte(node)});
-        return;
-    }
-    if (spec.strip_leading_docstrings &&
-        is_first_non_comment_docstring(ts_node_parent(node), node, spec)) {
-        spans.push_back({ts_node_start_byte(node), ts_node_end_byte(node)});
-        return;
-    }
-    uint32_t count = ts_node_child_count(node);
-    for (uint32_t i = 0; i < count; ++i) {
-        collect_ignored_spans(ts_node_child(node, i), spec, spans);
+    struct Frame {
+        TSNode node;
+        size_t depth;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0});
+    size_t visited = 0;
+
+    while (!stack.empty() && visited < kMaxAstNodes) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        ++visited;
+        if (ts_node_is_null(cur.node) || cur.depth > kMaxAstDepth) {
+            continue;
+        }
+        std::string_view type = node_type(cur.node);
+        if (spec.comment_node_types.count(std::string(type)) > 0) {
+            spans.push_back({ts_node_start_byte(cur.node), ts_node_end_byte(cur.node)});
+            continue;
+        }
+        if (spec.strip_leading_docstrings &&
+            is_first_non_comment_docstring(ts_node_parent(cur.node), cur.node, spec)) {
+            spans.push_back({ts_node_start_byte(cur.node), ts_node_end_byte(cur.node)});
+            continue;
+        }
+        uint32_t count = ts_node_child_count(cur.node);
+        for (uint32_t i = count; i-- > 0;) {
+            stack.push_back({ts_node_child(cur.node, i), cur.depth + 1});
+        }
     }
 }
 
@@ -133,8 +159,14 @@ std::string remove_spans_cleanly(const std::string& source, std::vector<ByteSpan
         return a.start < b.start || (a.start == b.start && a.end < b.end);
     });
 
+    struct AdjustedSpan {
+        uint32_t start;
+        uint32_t end;
+        bool insert_space;
+    };
+
     // Merge overlapping/adjacent spans and expand full-line comment/docstring spans.
-    std::vector<ByteSpan> adjusted;
+    std::vector<AdjustedSpan> adjusted;
     for (ByteSpan sp : spans) {
         if (sp.start > source.size()) {
             continue;
@@ -165,6 +197,7 @@ std::string remove_spans_cleanly(const std::string& source, std::vector<ByteSpan
             ++line_end;
         }
 
+        bool insert_space = false;
         if (only_ws_left && only_ws_right) {
             sp.start = line_start;
             if (line_end < source.size() && source[line_end] == '\n') {
@@ -178,12 +211,17 @@ std::string remove_spans_cleanly(const std::string& source, std::vector<ByteSpan
                    (source[sp.start - 1] == ' ' || source[sp.start - 1] == '\t')) {
                 --sp.start;
             }
+        } else if (!only_ws_left && sp.start > 0 && sp.end < source.size() &&
+                   is_ident_char(source[sp.start - 1]) && is_ident_char(source[sp.end])) {
+            // Avoid merging adjacent tokens like `int/*c*/x` into `intx`.
+            insert_space = true;
         }
 
         if (!adjusted.empty() && sp.start <= adjusted.back().end) {
             adjusted.back().end = std::max(adjusted.back().end, sp.end);
+            adjusted.back().insert_space = adjusted.back().insert_space || insert_space;
         } else {
-            adjusted.push_back(sp);
+            adjusted.push_back({sp.start, sp.end, insert_space});
         }
     }
 
@@ -194,6 +232,9 @@ std::string remove_spans_cleanly(const std::string& source, std::vector<ByteSpan
         if (sp.start > cursor) {
             out.append(source, cursor, sp.start - cursor);
         }
+        if (sp.insert_space) {
+            out.push_back(' ');
+        }
         cursor = std::max(cursor, sp.end);
     }
     if (cursor < source.size()) {
@@ -202,88 +243,125 @@ std::string remove_spans_cleanly(const std::string& source, std::vector<ByteSpan
     return out;
 }
 
-void walk_complexity(TSNode node,
+void walk_complexity(TSNode root,
                      const std::string& source,
                      const LanguageSpec& spec,
                      int32_t& branches,
                      bool& has_code_token) {
-    if (ts_node_is_null(node)) {
+    if (ts_node_is_null(root)) {
         return;
     }
-    std::string_view type = node_type(node);
-    if (spec.comment_node_types.count(std::string(type)) > 0) {
-        return;
-    }
-    if (spec.strip_leading_docstrings &&
-        is_first_non_comment_docstring(ts_node_parent(node), node, spec)) {
-        return;
-    }
+    struct Frame {
+        TSNode node;
+        size_t depth;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0});
+    size_t visited = 0;
 
-    if (ts_node_child_count(node) == 0) {
-        if (!trim_copy(node_text(node, source)).empty()) {
-            has_code_token = true;
+    while (!stack.empty() && visited < kMaxAstNodes) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        ++visited;
+        if (ts_node_is_null(cur.node) || cur.depth > kMaxAstDepth) {
+            continue;
         }
-        return;
-    }
+        std::string_view type = node_type(cur.node);
+        if (spec.comment_node_types.count(std::string(type)) > 0) {
+            continue;
+        }
+        if (spec.strip_leading_docstrings &&
+            is_first_non_comment_docstring(ts_node_parent(cur.node), cur.node, spec)) {
+            continue;
+        }
 
-    if (spec.complexity_node_types.count(std::string(type)) > 0) {
-        if (type == "case_statement") {
-            TSNode kw = ts_node_child(node, 0);
-            if (!ts_node_is_null(kw) && node_text(kw, source) == "case") {
+        uint32_t count = ts_node_child_count(cur.node);
+        if (count == 0) {
+            if (!trim_copy(node_text(cur.node, source)).empty()) {
+                has_code_token = true;
+            }
+            continue;
+        }
+
+        if (spec.complexity_node_types.count(std::string(type)) > 0) {
+            if (type == "case_statement") {
+                TSNode kw = ts_node_child(cur.node, 0);
+                if (!ts_node_is_null(kw) && node_text(kw, source) == "case") {
+                    ++branches;
+                }
+            } else {
                 ++branches;
             }
-        } else {
-            ++branches;
+        } else if (!spec.complexity_binary_ops.empty() && type == "binary_expression") {
+            TSNode op = ts_node_child_by_field_name(cur.node, "operator", 8);
+            if (!ts_node_is_null(op) &&
+                spec.complexity_binary_ops.count(std::string(node_text(op, source))) > 0) {
+                ++branches;
+            }
         }
-    } else if (!spec.complexity_binary_ops.empty() && type == "binary_expression") {
-        TSNode op = ts_node_child_by_field_name(node, "operator", 8);
-        if (!ts_node_is_null(op) &&
-            spec.complexity_binary_ops.count(std::string(node_text(op, source))) > 0) {
-            ++branches;
-        }
-    }
 
-    uint32_t count = ts_node_child_count(node);
-    for (uint32_t i = 0; i < count; ++i) {
-        walk_complexity(ts_node_child(node, i), source, spec, branches, has_code_token);
+        for (uint32_t i = count; i-- > 0;) {
+            stack.push_back({ts_node_child(cur.node, i), cur.depth + 1});
+        }
     }
 }
 
-void append_canonical_fingerprint(TSNode node,
+void append_canonical_fingerprint(TSNode root,
                                   const std::string& source,
                                   const LanguageSpec& spec,
                                   std::string& out) {
-    if (ts_node_is_null(node)) {
+    if (ts_node_is_null(root)) {
         return;
     }
-    std::string_view type = node_type(node);
-    if (spec.comment_node_types.count(std::string(type)) > 0) {
-        return;
-    }
-    if (spec.strip_leading_docstrings &&
-        is_first_non_comment_docstring(ts_node_parent(node), node, spec)) {
-        return;
-    }
+    struct Frame {
+        TSNode node;
+        size_t depth;
+        bool closing;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0, false});
+    size_t visited = 0;
 
-    uint32_t count = ts_node_child_count(node);
-    if (count == 0) {
-        std::string tok = trim_copy(node_text(node, source));
-        if (!tok.empty()) {
-            out.push_back('[');
-            out.append(type);
-            out.push_back(':');
-            out.append(tok);
-            out.push_back(']');
+    while (!stack.empty() && visited < kMaxAstNodes && out.size() < 512 * 1024) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        if (cur.closing) {
+            out.push_back(')');
+            continue;
         }
-        return;
-    }
+        ++visited;
+        if (ts_node_is_null(cur.node) || cur.depth > kMaxAstDepth) {
+            continue;
+        }
+        std::string_view type = node_type(cur.node);
+        if (spec.comment_node_types.count(std::string(type)) > 0) {
+            continue;
+        }
+        if (spec.strip_leading_docstrings &&
+            is_first_non_comment_docstring(ts_node_parent(cur.node), cur.node, spec)) {
+            continue;
+        }
 
-    out.push_back('(');
-    out.append(type);
-    for (uint32_t i = 0; i < count; ++i) {
-        append_canonical_fingerprint(ts_node_child(node, i), source, spec, out);
+        uint32_t count = ts_node_child_count(cur.node);
+        if (count == 0) {
+            std::string tok = trim_copy(node_text(cur.node, source));
+            if (!tok.empty()) {
+                out.push_back('[');
+                out.append(type);
+                out.push_back(':');
+                out.append(tok);
+                out.push_back(']');
+            }
+            continue;
+        }
+
+        out.push_back('(');
+        out.append(type);
+        stack.push_back({cur.node, cur.depth, true});
+        for (uint32_t i = count; i-- > 0;) {
+            stack.push_back({ts_node_child(cur.node, i), cur.depth + 1, false});
+        }
     }
-    out.push_back(')');
 }
 
 TSNode fingerprint_target_node(TSNode node) {
@@ -362,58 +440,81 @@ struct SymbolMaps {
     std::map<std::string, std::string> classes;
 };
 
-void collect_symbols(TSNode node,
+void collect_symbols(TSNode root,
                      const std::string& source,
                      const LanguageSpec& spec,
                      std::vector<std::string>& scope_stack,
                      SymbolMaps& symbols) {
-    if (ts_node_is_null(node)) {
+    if (ts_node_is_null(root)) {
         return;
     }
-    std::string_view type = node_type(node);
-    if (spec.comment_node_types.count(std::string(type)) > 0) {
-        return;
-    }
+    struct Frame {
+        TSNode node;
+        size_t depth;
+        bool pop_scope;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0, false});
+    size_t visited = 0;
 
-    if (spec.class_node_types.count(std::string(type)) > 0) {
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
-        // Skip C++ forward declarations (no body) or anonymous structs
-        if (!ts_node_is_null(body) && !ts_node_is_null(name_node)) {
-            std::string cls_name = trim_copy(node_text(name_node, source));
-            std::string qual_name;
-            for (const auto& s : scope_stack) {
-                qual_name.append(s);
-                qual_name.append(spec.scope_separator);
+    while (!stack.empty() && visited < kMaxAstNodes) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        if (cur.pop_scope) {
+            if (!scope_stack.empty()) {
+                scope_stack.pop_back();
             }
-            qual_name.append(cls_name);
+            continue;
+        }
+        ++visited;
+        if (ts_node_is_null(cur.node) || cur.depth > kMaxAstDepth) {
+            continue;
+        }
+        std::string_view type = node_type(cur.node);
+        if (spec.comment_node_types.count(std::string(type)) > 0) {
+            continue;
+        }
 
-            std::string fp;
-            append_canonical_fingerprint(fingerprint_target_node(node), source, spec, fp);
-            symbols.classes[qual_name] = std::move(fp);
+        if (spec.class_node_types.count(std::string(type)) > 0) {
+            TSNode body = ts_node_child_by_field_name(cur.node, "body", 4);
+            TSNode name_node = ts_node_child_by_field_name(cur.node, "name", 4);
+            // Skip C++ forward declarations (no body) or anonymous structs
+            if (!ts_node_is_null(body) && !ts_node_is_null(name_node)) {
+                std::string cls_name = trim_copy(node_text(name_node, source));
+                std::string qual_name;
+                for (const auto& s : scope_stack) {
+                    qual_name.append(s);
+                    qual_name.append(spec.scope_separator);
+                }
+                qual_name.append(cls_name);
 
-            scope_stack.push_back(cls_name);
-            uint32_t count = ts_node_named_child_count(node);
-            for (uint32_t i = 0; i < count; ++i) {
-                collect_symbols(ts_node_named_child(node, i), source, spec, scope_stack, symbols);
+                std::string fp;
+                append_canonical_fingerprint(fingerprint_target_node(cur.node), source, spec, fp);
+                symbols.classes[qual_name] = std::move(fp);
+
+                scope_stack.push_back(cls_name);
+                stack.push_back({cur.node, cur.depth, true});
+                uint32_t count = ts_node_named_child_count(cur.node);
+                for (uint32_t i = count; i-- > 0;) {
+                    stack.push_back({ts_node_named_child(cur.node, i), cur.depth + 1, false});
+                }
+                continue;
             }
-            scope_stack.pop_back();
-            return;
         }
-    }
 
-    if (spec.function_node_types.count(std::string(type)) > 0) {
-        std::string qual_name = extract_function_name(node, source, spec, scope_stack);
-        if (!qual_name.empty()) {
-            std::string fp;
-            append_canonical_fingerprint(fingerprint_target_node(node), source, spec, fp);
-            symbols.functions[qual_name] = std::move(fp);
+        if (spec.function_node_types.count(std::string(type)) > 0) {
+            std::string qual_name = extract_function_name(cur.node, source, spec, scope_stack);
+            if (!qual_name.empty()) {
+                std::string fp;
+                append_canonical_fingerprint(fingerprint_target_node(cur.node), source, spec, fp);
+                symbols.functions[qual_name] = std::move(fp);
+            }
         }
-    }
 
-    uint32_t count = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < count; ++i) {
-        collect_symbols(ts_node_named_child(node, i), source, spec, scope_stack, symbols);
+        uint32_t count = ts_node_named_child_count(cur.node);
+        for (uint32_t i = count; i-- > 0;) {
+            stack.push_back({ts_node_named_child(cur.node, i), cur.depth + 1, false});
+        }
     }
 }
 
@@ -437,12 +538,16 @@ std::vector<std::string> diff_symbol_maps(const std::map<std::string, std::strin
 std::string resolve_py_attribute_chain(TSNode node,
                                        const std::string& source,
                                        const std::unordered_map<std::string, std::string>& aliases,
-                                       std::string& out_resolved) {
+                                       std::string& out_resolved,
+                                       size_t depth = 0) {
+    if (depth > 64 || ts_node_is_null(node)) {
+        return {};
+    }
     if (node_type(node) == "attribute") {
         TSNode obj = ts_node_child_by_field_name(node, "object", 6);
         TSNode attr = ts_node_child_by_field_name(node, "attribute", 9);
         std::string obj_resolved;
-        std::string obj_raw = resolve_py_attribute_chain(obj, source, aliases, obj_resolved);
+        std::string obj_raw = resolve_py_attribute_chain(obj, source, aliases, obj_resolved, depth + 1);
         std::string attr_txt = trim_copy(node_text(attr, source));
         if (!obj_raw.empty() && !attr_txt.empty()) {
             if (!obj_resolved.empty()) {
@@ -465,112 +570,147 @@ std::string resolve_py_attribute_chain(TSNode node,
     return {};
 }
 
-void collect_symbol_references(TSNode node,
+void extract_identifiers_from_text(std::string_view text, std::set<std::string>& refs) {
+    size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char ch = static_cast<unsigned char>(text[i]);
+        if (std::isalpha(ch) || ch == '_') {
+            size_t start = i;
+            ++i;
+            while (i < text.size() && is_ident_char(text[i])) {
+                ++i;
+            }
+            refs.emplace(text.substr(start, i - start));
+        } else {
+            ++i;
+        }
+    }
+}
+
+void collect_symbol_references(TSNode root,
                                const std::string& source,
                                const LanguageSpec& spec,
                                std::unordered_map<std::string, std::string>& py_aliases,
                                std::set<std::string>& refs) {
-    if (ts_node_is_null(node)) {
+    if (ts_node_is_null(root)) {
         return;
     }
-    std::string_view type = node_type(node);
-    if (spec.comment_node_types.count(std::string(type)) > 0 ||
-        spec.string_node_types.count(std::string(type)) > 0) {
-        return;
-    }
+    struct Frame {
+        TSNode node;
+        size_t depth;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, 0});
+    size_t visited = 0;
 
-    if (spec.language == Language::Python) {
-        if (type == "import_statement") {
-            uint32_t n = ts_node_named_child_count(node);
-            for (uint32_t i = 0; i < n; ++i) {
-                TSNode ch = ts_node_named_child(node, i);
-                std::string_view ctype = node_type(ch);
-                if (ctype == "dotted_name") {
-                    refs.insert(trim_copy(node_text(ch, source)));
-                } else if (ctype == "aliased_import") {
-                    TSNode name_n = ts_node_child_by_field_name(ch, "name", 4);
-                    TSNode alias_n = ts_node_child_by_field_name(ch, "alias", 5);
-                    std::string orig = trim_copy(node_text(name_n, source));
-                    std::string alias = trim_copy(node_text(alias_n, source));
-                    if (!orig.empty()) {
-                        refs.insert(orig);
-                        if (!alias.empty()) {
-                            py_aliases[alias] = orig;
+    while (!stack.empty() && visited < kMaxAstNodes) {
+        Frame cur = stack.back();
+        stack.pop_back();
+        ++visited;
+        if (ts_node_is_null(cur.node) || cur.depth > kMaxAstDepth) {
+            continue;
+        }
+        std::string_view type = node_type(cur.node);
+        if (spec.comment_node_types.count(std::string(type)) > 0 ||
+            spec.string_node_types.count(std::string(type)) > 0) {
+            continue;
+        }
+
+        if (spec.language == Language::Python) {
+            if (type == "import_statement") {
+                uint32_t n = ts_node_named_child_count(cur.node);
+                for (uint32_t i = 0; i < n; ++i) {
+                    TSNode ch = ts_node_named_child(cur.node, i);
+                    std::string_view ctype = node_type(ch);
+                    if (ctype == "dotted_name") {
+                        refs.insert(trim_copy(node_text(ch, source)));
+                    } else if (ctype == "aliased_import") {
+                        TSNode name_n = ts_node_child_by_field_name(ch, "name", 4);
+                        TSNode alias_n = ts_node_child_by_field_name(ch, "alias", 5);
+                        std::string orig = trim_copy(node_text(name_n, source));
+                        std::string alias = trim_copy(node_text(alias_n, source));
+                        if (!orig.empty()) {
+                            refs.insert(orig);
+                            if (!alias.empty()) {
+                                py_aliases[alias] = orig;
+                            }
                         }
                     }
                 }
+                continue;
             }
-            return;
-        }
 
-        if (type == "import_from_statement") {
-            TSNode mod_n = ts_node_child_by_field_name(node, "module_name", 11);
-            std::string mod_name = trim_copy(node_text(mod_n, source));
-            if (!mod_name.empty()) {
-                refs.insert(mod_name);
-            }
-            uint32_t n = ts_node_named_child_count(node);
-            for (uint32_t i = 0; i < n; ++i) {
-                TSNode ch = ts_node_named_child(node, i);
-                if (!ts_node_is_null(mod_n) && ts_node_eq(ch, mod_n)) {
-                    continue;
+            if (type == "import_from_statement") {
+                TSNode mod_n = ts_node_child_by_field_name(cur.node, "module_name", 11);
+                std::string mod_name = trim_copy(node_text(mod_n, source));
+                if (!mod_name.empty()) {
+                    refs.insert(mod_name);
                 }
-                std::string_view ctype = node_type(ch);
-                if (ctype == "dotted_name") {
-                    std::string sym = trim_copy(node_text(ch, source));
-                    if (!sym.empty()) {
-                        refs.insert(sym);
-                        if (!mod_name.empty()) {
-                            std::string full = mod_name + "." + sym;
+                uint32_t n = ts_node_named_child_count(cur.node);
+                for (uint32_t i = 0; i < n; ++i) {
+                    TSNode ch = ts_node_named_child(cur.node, i);
+                    if (!ts_node_is_null(mod_n) && ts_node_eq(ch, mod_n)) {
+                        continue;
+                    }
+                    std::string_view ctype = node_type(ch);
+                    if (ctype == "dotted_name") {
+                        std::string sym = trim_copy(node_text(ch, source));
+                        if (!sym.empty()) {
+                            refs.insert(sym);
+                            if (!mod_name.empty()) {
+                                std::string full = mod_name + "." + sym;
+                                refs.insert(full);
+                                py_aliases[sym] = full;
+                            }
+                        }
+                    } else if (ctype == "aliased_import") {
+                        TSNode name_n = ts_node_child_by_field_name(ch, "name", 4);
+                        TSNode alias_n = ts_node_child_by_field_name(ch, "alias", 5);
+                        std::string sym = trim_copy(node_text(name_n, source));
+                        std::string alias = trim_copy(node_text(alias_n, source));
+                        if (!sym.empty()) {
+                            refs.insert(sym);
+                            std::string full = mod_name.empty() ? sym : (mod_name + "." + sym);
                             refs.insert(full);
-                            py_aliases[sym] = full;
-                        }
-                    }
-                } else if (ctype == "aliased_import") {
-                    TSNode name_n = ts_node_child_by_field_name(ch, "name", 4);
-                    TSNode alias_n = ts_node_child_by_field_name(ch, "alias", 5);
-                    std::string sym = trim_copy(node_text(name_n, source));
-                    std::string alias = trim_copy(node_text(alias_n, source));
-                    if (!sym.empty()) {
-                        refs.insert(sym);
-                        std::string full = mod_name.empty() ? sym : (mod_name + "." + sym);
-                        refs.insert(full);
-                        if (!alias.empty()) {
-                            py_aliases[alias] = full;
+                            if (!alias.empty()) {
+                                py_aliases[alias] = full;
+                            }
                         }
                     }
                 }
+                continue;
             }
-            return;
+
+            if (type == "attribute") {
+                std::string resolved;
+                std::string raw = resolve_py_attribute_chain(cur.node, source, py_aliases, resolved);
+                if (!raw.empty()) {
+                    refs.insert(raw);
+                }
+                if (!resolved.empty()) {
+                    refs.insert(resolved);
+                }
+            }
+        } else if (spec.language == Language::Cpp && type == "preproc_arg") {
+            extract_identifiers_from_text(node_text(cur.node, source), refs);
         }
 
-        if (type == "attribute") {
-            std::string resolved;
-            std::string raw = resolve_py_attribute_chain(node, source, py_aliases, resolved);
-            if (!raw.empty()) {
-                refs.insert(raw);
-            }
-            if (!resolved.empty()) {
-                refs.insert(resolved);
-            }
-        }
-    }
-
-    if (type == "identifier" || type == "field_identifier" || type == "qualified_identifier" ||
-        type == "field_expression") {
-        std::string txt = trim_copy(node_text(node, source));
-        if (!txt.empty()) {
-            refs.insert(txt);
-            auto it = py_aliases.find(txt);
-            if (it != py_aliases.end()) {
-                refs.insert(it->second);
+        if (type == "identifier" || type == "field_identifier" || type == "qualified_identifier" ||
+            type == "field_expression") {
+            std::string txt = trim_copy(node_text(cur.node, source));
+            if (!txt.empty()) {
+                refs.insert(txt);
+                auto it = py_aliases.find(txt);
+                if (it != py_aliases.end()) {
+                    refs.insert(it->second);
+                }
             }
         }
-    }
 
-    uint32_t count = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < count; ++i) {
-        collect_symbol_references(ts_node_named_child(node, i), source, spec, py_aliases, refs);
+        uint32_t count = ts_node_named_child_count(cur.node);
+        for (uint32_t i = count; i-- > 0;) {
+            stack.push_back({ts_node_named_child(cur.node, i), cur.depth + 1});
+        }
     }
 }
 
@@ -609,14 +749,45 @@ std::string compute_unified_line_diff(const std::string& old_text, const std::st
     }
     const std::vector<std::string> a = split_lines(old_text);
     const std::vector<std::string> b = split_lines(new_text);
-    const size_t n = a.size();
-    const size_t m = b.size();
 
-    // LCS DP table
+    // Trim common prefix and suffix before checking DP budget so small edits in large files stay fast.
+    size_t prefix = 0;
+    while (prefix < a.size() && prefix < b.size() && a[prefix] == b[prefix]) {
+        ++prefix;
+    }
+    size_t suffix = 0;
+    while (suffix < (a.size() - prefix) && suffix < (b.size() - prefix) &&
+           a[a.size() - 1 - suffix] == b[b.size() - 1 - suffix]) {
+        ++suffix;
+    }
+
+    const size_t n = a.size() - prefix - suffix;
+    const size_t m = b.size() - prefix - suffix;
+
+    // Guard against O(N*M) memory explosion on massive adversarial diffs.
+    if (n > 0 && m > 0 && n > kMaxDpMatrixCells / m) {
+        std::ostringstream out;
+        out << "@@ -" << (prefix + 1) << "," << n
+            << " +" << (prefix + 1) << "," << m << " @@\n";
+        for (size_t i = 0; i < n && out.tellp() < static_cast<std::streampos>(kMaxSanitizedDiffBytes); ++i) {
+            out << '-' << a[prefix + i] << '\n';
+        }
+        for (size_t j = 0; j < m && out.tellp() < static_cast<std::streampos>(kMaxSanitizedDiffBytes); ++j) {
+            out << '+' << b[prefix + j] << '\n';
+        }
+        std::string res = out.str();
+        if (res.size() > kMaxSanitizedDiffBytes) {
+            res.resize(kMaxSanitizedDiffBytes);
+            res.append("\n... [diff truncated]\n");
+        }
+        return res;
+    }
+
+    // LCS DP table over the trimmed diff window only
     std::vector<std::vector<size_t>> dp(n + 1, std::vector<size_t>(m + 1, 0));
     for (size_t i = n; i-- > 0;) {
         for (size_t j = m; j-- > 0;) {
-            if (a[i] == b[j]) {
+            if (a[prefix + i] == b[prefix + j]) {
                 dp[i][j] = 1 + dp[i + 1][j + 1];
             } else {
                 dp[i][j] = std::max(dp[i + 1][j], dp[i][j + 1]);
@@ -625,28 +796,37 @@ std::string compute_unified_line_diff(const std::string& old_text, const std::st
     }
 
     std::vector<DiffOp> ops;
+    ops.reserve(a.size() + b.size());
+    for (size_t k = 0; k < prefix; ++k) {
+        ops.push_back({' ', k, k});
+    }
+
     size_t i = 0;
     size_t j = 0;
     while (i < n && j < m) {
-        if (a[i] == b[j]) {
-            ops.push_back({' ', i, j});
+        if (a[prefix + i] == b[prefix + j]) {
+            ops.push_back({' ', prefix + i, prefix + j});
             ++i;
             ++j;
         } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-            ops.push_back({'-', i, j});
+            ops.push_back({'-', prefix + i, prefix + j});
             ++i;
         } else {
-            ops.push_back({'+', i, j});
+            ops.push_back({'+', prefix + i, prefix + j});
             ++j;
         }
     }
     while (i < n) {
-        ops.push_back({'-', i, j});
+        ops.push_back({'-', prefix + i, prefix + j});
         ++i;
     }
     while (j < m) {
-        ops.push_back({'+', i, j});
+        ops.push_back({'+', prefix + i, prefix + j});
         ++j;
+    }
+
+    for (size_t k = 0; k < suffix; ++k) {
+        ops.push_back({' ', a.size() - suffix + k, b.size() - suffix + k});
     }
 
     constexpr size_t kContext = 3;
@@ -813,24 +993,50 @@ AstDiffSummary AstDiffer::diff_sources(const std::string& old_source,
                                        const std::string& new_source,
                                        const std::vector<std::string>& banned_symbols) {
     AstDiffSummary summary;
-    const std::string clean_old = strip_comments(old_source);
-    const std::string clean_new = strip_comments(new_source);
+    const LanguageSpec* spec =
+        (is_valid() && registry_ != nullptr) ? registry_->find_by_language(current_lang_) : nullptr;
+
+    TreePtr old_tree = (spec != nullptr && !old_source.empty())
+                           ? parse_tree(parser_, old_source)
+                           : TreePtr(nullptr, &ts_tree_delete);
+    TreePtr new_tree = (spec != nullptr && !new_source.empty())
+                           ? parse_tree(parser_, new_source)
+                           : TreePtr(nullptr, &ts_tree_delete);
+
+    std::string clean_old = old_source;
+    std::string clean_new = new_source;
+    int32_t old_complexity = 0;
+    int32_t new_complexity = 0;
+
+    if (spec != nullptr && old_tree) {
+        std::vector<ByteSpan> spans;
+        collect_ignored_spans(ts_tree_root_node(old_tree.get()), *spec, spans);
+        clean_old = remove_spans_cleanly(old_source, std::move(spans));
+
+        int32_t branches = 0;
+        bool has_code = false;
+        walk_complexity(ts_tree_root_node(old_tree.get()), old_source, *spec, branches, has_code);
+        old_complexity = has_code ? (1 + branches) : 0;
+    }
+
+    if (spec != nullptr && new_tree) {
+        std::vector<ByteSpan> spans;
+        collect_ignored_spans(ts_tree_root_node(new_tree.get()), *spec, spans);
+        clean_new = remove_spans_cleanly(new_source, std::move(spans));
+
+        int32_t branches = 0;
+        bool has_code = false;
+        walk_complexity(ts_tree_root_node(new_tree.get()), new_source, *spec, branches, has_code);
+        new_complexity = has_code ? (1 + branches) : 0;
+    }
 
     summary.loc_delta = count_non_empty_lines(clean_new) - count_non_empty_lines(clean_old);
     summary.sanitized_diff = compute_unified_line_diff(clean_old, clean_new);
-    summary.complexity_delta =
-        compute_cyclomatic_complexity(new_source) - compute_cyclomatic_complexity(old_source);
+    summary.complexity_delta = new_complexity - old_complexity;
 
-    if (!is_valid()) {
+    if (!is_valid() || spec == nullptr) {
         return summary;
     }
-    const LanguageSpec* spec = registry_->find_by_language(current_lang_);
-    if (spec == nullptr) {
-        return summary;
-    }
-
-    TreePtr old_tree = parse_tree(parser_, old_source);
-    TreePtr new_tree = parse_tree(parser_, new_source);
 
     SymbolMaps old_symbols;
     SymbolMaps new_symbols;

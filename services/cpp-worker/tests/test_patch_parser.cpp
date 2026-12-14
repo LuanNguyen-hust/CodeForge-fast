@@ -165,4 +165,58 @@ TEST(PatchParserTest, DeduplicatesAndSortsMultiFileTouchedPaths) {
     EXPECT_EQ(res.touched_files, expected);
 }
 
+TEST(PatchParserTest, RejectsQuotedPathsArbitraryPrefixesOctalSymlinksAndBinaryPatches) {
+    const std::vector<std::string> banned = {"hidden_tests/", ".git/", "CMakeLists.txt"};
+
+    std::string quoted_bypass =
+        "diff --git \"a/hidden_tests/test_pool.py\" \"b/hidden_tests/test_pool.py\"\n"
+        "--- \"a/hidden_tests/test_pool.py\"\n"
+        "+++ \"b/hidden_tests/test_pool.py\"\n"
+        "@@ -1 +1 @@\n-a\n+b\n";
+    EXPECT_EQ(analyze_unified_patch(quoted_bypass, banned).status,
+              PatchSecurityStatus::MALFORMED_DIFF_HEADER);
+
+    std::string custom_prefix =
+        "diff --git x/hidden_tests/test_pool.py y/hidden_tests/test_pool.py\n"
+        "--- x/hidden_tests/test_pool.py\n"
+        "+++ y/hidden_tests/test_pool.py\n"
+        "@@ -1 +1 @@\n-a\n+b\n";
+    EXPECT_EQ(analyze_unified_patch(custom_prefix, banned).status,
+              PatchSecurityStatus::MALFORMED_DIFF_HEADER);
+
+    std::string octal_symlink =
+        "diff --git a/link b/link\n"
+        "new file mode 0120777\n"
+        "--- /dev/null\n"
+        "+++ b/link\n"
+        "@@ -0,0 +1 @@\n+/etc/passwd\n";
+    EXPECT_EQ(analyze_unified_patch(octal_symlink, banned).status,
+              PatchSecurityStatus::SYMLINK_CREATION_BLOCKED);
+
+    std::string gitlink_submodule =
+        "diff --git a/sub b/sub\n"
+        "new file mode 160000\n"
+        "--- /dev/null\n"
+        "+++ b/sub\n"
+        "@@ -0,0 +1 @@\n+Subproject commit deadbeef\n";
+    EXPECT_EQ(analyze_unified_patch(gitlink_submodule, banned).status,
+              PatchSecurityStatus::MALFORMED_DIFF_HEADER);
+
+    std::string binary_patch =
+        "diff --git a/src/bin.dat b/src/bin.dat\n"
+        "GIT binary patch\n"
+        "literal 4\nLcmZQ%;@5-00000\n";
+    EXPECT_EQ(analyze_unified_patch(binary_patch, banned).status,
+              PatchSecurityStatus::MALFORMED_DIFF_HEADER);
+
+    // Component-boundary check: banning CMakeLists.txt must not block CMakeLists.txt.bak.
+    std::string sibling_file =
+        "diff --git a/CMakeLists.txt.bak b/CMakeLists.txt.bak\n"
+        "--- a/CMakeLists.txt.bak\n"
+        "+++ b/CMakeLists.txt.bak\n"
+        "@@ -1 +1 @@\n-a\n+b\n";
+    EXPECT_EQ(analyze_unified_patch(sibling_file, banned).status,
+              PatchSecurityStatus::SAFE);
+}
+
 }  // namespace
