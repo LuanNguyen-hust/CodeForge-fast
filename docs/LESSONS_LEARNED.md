@@ -30,10 +30,15 @@
 ### MCP Secret Hygiene
 * **Lesson:** Keep MCP credentials/tokens in user-level `~/.gemini/config/mcp_config.json` and ignore `.agents/` in `.gitignore` so local tokens or PATs are never tracked in Git.
 
-### `monaco-editor@0.58.0` Package Exports & Next.js Asset Copying
-* **Symptom:** `require.resolve('monaco-editor/package.json')` threw `MODULE_NOT_FOUND` in `copy-monaco-assets.mjs`.
-* **Root Cause:** `monaco-editor@0.58.0` defines a strict `exports` map that omits `./package.json` while exporting `.` (`"require": "./min/vs/index.js"`).
-* **Resolution:** Resolve `path.dirname(require.resolve('monaco-editor'))` directly to locate `min/vs` and copy it to `apps/web/public/monaco/vs` via `predev` / `prebuild`.
+### `monaco-editor@0.58.0` Package Exports & Next.js Asset Copying (`pnpm` Lifecycle Scripts)
+* **Symptom:** `require.resolve('monaco-editor/package.json')` threw `MODULE_NOT_FOUND` in `copy-monaco-assets.mjs`, and `pnpm` skipped `predev`/`prebuild` scripts on fresh checkouts leaving `/monaco/vs/loader.js` returning `404`.
+* **Root Cause:** `monaco-editor@0.58.0` defines a strict `exports` map that omits `./package.json` while exporting `.` (`"require": "./min/vs/index.js"`), and `pnpm` v8+ disables `pre*`/`post*` lifecycle hooks by default (`enable-pre-post-scripts=false`).
+* **Resolution:** Resolve `path.dirname(require.resolve('monaco-editor'))` directly to locate `min/vs` and chain `node scripts/copy-monaco-assets.mjs && next dev/build` explicitly inside `apps/web/package.json` instead of relying on `predev`/`prebuild`.
+
+### `diff@7.0.0` `structuredPatch` Off-by-One on Empty Files (`oldLines === 0`)
+* **Symptom:** Diffing an empty file (`""`, such as `src/__init__.py`) to `"x = 1\n"` produced `@@ -1,0 +1,1 @@`, which `applyPatch` hydrated back as `"\nx = 1"`.
+* **Root Cause:** `structuredPatch` stores 1-based `oldStart: 1, oldLines: 0` internally (which `formatPatch` decrements to `0` on serialization and `parsePatch` increments back to `1`). Hand-formatting hunk headers without decrementing `oldStart` when `oldLines === 0` (or `newStart` when `newLines === 0`) shifts the insertion index by +1 line.
+* **Resolution:** Decrement `oldStart` / `newStart` by 1 whenever `oldLines === 0` / `newLines === 0` when formatting unified diff hunk headers.
 
 ### Vitest + `@vitejs/plugin-react` with Next.js `"jsx": "preserve"`
 * **Symptom:** Vitest failed loading `vitest.config.ts` (`@vitejs/plugin-react` ESM-only error), and React JSX tests threw `ReferenceError: React is not defined`.
@@ -130,3 +135,7 @@
 ### Hermetic C++20 Builds vs. `.gitignore`d Build Directories
 * **Symptom / Risk:** Keeping `build/` inside a challenge's `.gitignore` preserves compiled `.o` / test binaries across `WorkspaceTransaction` runs (`git clean -fd` skips ignored dirs), allowing stale binaries or coarse mtime resolution to leak one candidate's compiled patch into the next session.
 * **Resolution:** Pre-install static GoogleTest (`libgtest.a`, `libgtest_main.a`, `GTestConfig.cmake`) into `/usr/local` during the worker image build and leave `build/` **unignored** in challenge repositories so `~WorkspaceTransaction()`'s `git clean -fd` removes all compiled artifacts hermetically after every run.
+
+### Pipe-EOF Wall-Clock Timeout Bypass (`close(1); close(2)`) & Child `STDIN` Leak
+* **Symptom / Risk:** A child process closing `STDOUT_FILENO`/`STDERR_FILENO` caused `drain_output()` to exit on `read() == 0` (EOF) without killing the child, leaving `wait4()` blocked indefinitely past `timeout_ms`. Simultaneously, inheriting `STDIN_FILENO` from `worker_daemon` let child code mutate the shared NDJSON pipe (`O_NONBLOCK`).
+* **Resolution:** Track the monotonic deadline across both pipe polling and child exit (`waitid(..., WEXITED | WNOHANG | WNOWAIT)` loop until deadline), redirect child `STDIN_FILENO` to `/dev/null` and `SIGPIPE` to `SIG_DFL`, and use `pipe2(..., O_CLOEXEC)` for separate `stdout`/`stderr` pipes.
