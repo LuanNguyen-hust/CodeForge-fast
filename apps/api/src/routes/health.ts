@@ -18,7 +18,8 @@ export async function registerHealthRoutes(
       deps.patchStore.ping().catch(() => false),
     ]);
     const poolStats = deps.workerPool.getStats();
-    const healthy = dbOk && redisOk;
+    const poolHealthy = poolStats.poolSize === 0 || poolStats.idleCount + poolStats.busyCount > 0;
+    const healthy = dbOk && redisOk && poolHealthy;
 
     return reply.code(healthy ? 200 : 503).send({
       status: healthy ? 'ok' : 'degraded',

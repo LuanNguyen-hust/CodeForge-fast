@@ -1,11 +1,14 @@
 import type { ExecutionRequest, ExecutionResponse } from '@codeforge/shared-types';
-import { ServiceUnavailableError } from '../errors/app-error';
+import { AppError, ServiceUnavailableError } from '../errors/app-error';
 import type { IWorkerFactory, IWorkerHandle } from './worker-process';
 
 export interface WorkerPoolConfig {
   poolSize: number;
   acquireTimeoutMs: number;
   executionTimeoutMs: number;
+  maxQueueSize?: number;
+  recycleAfterExecute?: boolean;
+  transportGraceMs?: number;
 }
 
 export interface WorkerPoolStats {
@@ -22,16 +25,21 @@ interface PoolWaiter {
   timer: NodeJS.Timeout;
 }
 
+const DEFAULT_TRANSPORT_GRACE_MS = 5000;
+
 export class WorkerPoolService {
   private readonly factory: IWorkerFactory;
   private readonly config: WorkerPoolConfig;
   private readonly idleHandles: IWorkerHandle[] = [];
   private readonly busyHandles = new Set<IWorkerHandle>();
   private readonly waiters: PoolWaiter[] = [];
+  private readonly pendingSpawns = new Set<Promise<void>>();
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
   private workerSeq = 0;
   private totalReplacements = 0;
   private initialized = false;
   private shuttingDown = false;
+  private shutdownPromise: Promise<void> | null = null;
 
   constructor(factory: IWorkerFactory, config: WorkerPoolConfig) {
     this.factory = factory;
@@ -40,13 +48,27 @@ export class WorkerPoolService {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    this.initialized = true;
     const spawns = Array.from({ length: this.config.poolSize }, () => this.spawnFreshWorker());
-    const handles = await Promise.all(spawns);
-    if (this.shuttingDown) {
-      await Promise.all(handles.map((h) => h.dispose()));
+    const settled = await Promise.allSettled(spawns);
+    const handles: IWorkerHandle[] = [];
+    let firstError: unknown = null;
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        handles.push(item.value);
+      } else if (firstError === null) {
+        firstError = item.reason;
+      }
+    }
+
+    if (firstError !== null || this.shuttingDown) {
+      await Promise.all(handles.map((h) => h.dispose().catch(() => undefined)));
+      if (firstError !== null) {
+        throw firstError;
+      }
       return;
     }
+
+    this.initialized = true;
     for (const handle of handles) {
       this.idleHandles.push(handle);
     }
@@ -63,12 +85,14 @@ export class WorkerPoolService {
         this.busyHandles.add(candidate);
         return candidate;
       }
-      // Replace unhealthy idle worker immediately before returning.
       this.totalReplacements += 1;
       await candidate.dispose().catch(() => undefined);
-      const fresh = await this.spawnFreshWorker();
-      this.busyHandles.add(fresh);
-      return fresh;
+      this.replaceInBackground();
+    }
+
+    const maxQueueSize = this.config.maxQueueSize ?? Math.max(this.config.poolSize * 8, 16);
+    if (this.waiters.length >= maxQueueSize) {
+      throw new ServiceUnavailableError('Execution queue is saturated, please retry shortly');
     }
 
     return new Promise<IWorkerHandle>((resolve, reject) => {
@@ -98,40 +122,66 @@ export class WorkerPoolService {
       return;
     }
 
-    if (handle.isHealthy()) {
+    if (!this.config.recycleAfterExecute && handle.isHealthy()) {
       this.assignToWaiterOrIdle(handle);
       return;
     }
 
-    this.totalReplacements += 1;
+    if (!handle.isHealthy()) {
+      this.totalReplacements += 1;
+    }
     await handle.dispose().catch(() => undefined);
     this.replaceInBackground();
   }
 
   async execute(request: ExecutionRequest): Promise<ExecutionResponse> {
     const handle = await this.acquire();
+    const requestTimeoutMs = request.timeoutMs ?? this.config.executionTimeoutMs;
+    const transportGraceMs = this.config.transportGraceMs ?? DEFAULT_TRANSPORT_GRACE_MS;
+    const effectiveRequest: ExecutionRequest =
+      request.timeoutMs !== undefined ? request : { ...request, timeoutMs: requestTimeoutMs };
+
     try {
-      const timeoutMs = request.timeoutMs ?? this.config.executionTimeoutMs;
-      return await handle.execute(request, timeoutMs);
+      return await handle.execute(effectiveRequest, requestTimeoutMs + transportGraceMs);
+    } catch (err) {
+      if (err instanceof AppError) {
+        throw err;
+      }
+      throw new ServiceUnavailableError(
+        err instanceof Error ? err.message : 'Execution worker failed unexpectedly'
+      );
     } finally {
       await this.release(handle);
     }
   }
 
   async shutdown(): Promise<void> {
-    if (this.shuttingDown) return;
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
+    }
     this.shuttingDown = true;
 
-    while (this.waiters.length > 0) {
-      const waiter = this.waiters.shift()!;
-      clearTimeout(waiter.timer);
-      waiter.reject(new ServiceUnavailableError('Worker pool is shutting down'));
-    }
+    this.shutdownPromise = (async () => {
+      for (const timer of this.retryTimers) {
+        clearTimeout(timer);
+      }
+      this.retryTimers.clear();
 
-    const all = [...this.idleHandles, ...this.busyHandles];
-    this.idleHandles.length = 0;
-    this.busyHandles.clear();
-    await Promise.all(all.map((h) => h.dispose().catch(() => undefined)));
+      while (this.waiters.length > 0) {
+        const waiter = this.waiters.shift()!;
+        clearTimeout(waiter.timer);
+        waiter.reject(new ServiceUnavailableError('Worker pool is shutting down'));
+      }
+
+      await Promise.allSettled(Array.from(this.pendingSpawns));
+
+      const all = [...this.idleHandles, ...this.busyHandles];
+      this.idleHandles.length = 0;
+      this.busyHandles.clear();
+      await Promise.all(all.map((h) => h.dispose().catch(() => undefined)));
+    })();
+
+    return this.shutdownPromise;
   }
 
   getStats(): WorkerPoolStats {
@@ -160,8 +210,12 @@ export class WorkerPoolService {
     this.idleHandles.push(handle);
   }
 
-  private replaceInBackground(): void {
-    this.spawnFreshWorker()
+  private replaceInBackground(attempt = 0): void {
+    if (this.shuttingDown) {
+      return;
+    }
+
+    const p = this.spawnFreshWorker()
       .then(async (fresh) => {
         if (this.shuttingDown) {
           await fresh.dispose().catch(() => undefined);
@@ -170,6 +224,9 @@ export class WorkerPoolService {
         this.assignToWaiterOrIdle(fresh);
       })
       .catch((err) => {
+        if (this.shuttingDown) {
+          return;
+        }
         if (this.waiters.length > 0) {
           const waiter = this.waiters.shift()!;
           clearTimeout(waiter.timer);
@@ -179,6 +236,19 @@ export class WorkerPoolService {
             )
           );
         }
+        // Retry with bounded exponential backoff so pool capacity never permanently shrinks to 0.
+        const backoffMs = Math.min(250 * 2 ** Math.min(attempt, 5), 5000);
+        const timer = setTimeout(() => {
+          this.retryTimers.delete(timer);
+          this.replaceInBackground(attempt + 1);
+        }, backoffMs);
+        timer.unref();
+        this.retryTimers.add(timer);
+      })
+      .finally(() => {
+        this.pendingSpawns.delete(p);
       });
+
+    this.pendingSpawns.add(p);
   }
 }

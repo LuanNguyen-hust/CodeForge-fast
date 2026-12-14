@@ -35,6 +35,9 @@ describe('FilesystemChallengeFileProvider', () => {
 
     // Symlink pointing outside challengeDir must be skipped safely
     await fs.symlink('/etc/hosts', path.join(challengeDir, 'src', 'escape_link'));
+    // Nested __pycache__ must also be excluded
+    await fs.mkdir(path.join(challengeDir, 'src', '__pycache__'), { recursive: true });
+    await fs.writeFile(path.join(challengeDir, 'src', '__pycache__', 'order_service.cpython-312.pyc'), 'pyc');
   });
 
   afterEach(async () => {
@@ -43,7 +46,7 @@ describe('FilesystemChallengeFileProvider', () => {
 
   it('loads visible challenge files sorted, marks bannedPaths readOnly, and excludes hidden/internal files', async () => {
     const provider = new FilesystemChallengeFileProvider(tmpRoot);
-    const files = await provider.loadFiles('py-order-leak', ['hidden_tests/', '.git/', 'pyproject.toml']);
+    const files = await provider.loadFiles('py-order-leak', ['hidden_tests/', '.git/', './pyproject.toml']);
 
     expect(files.map((f) => f.path)).toEqual([
       'public_tests/test_ok.py',
@@ -58,11 +61,20 @@ describe('FilesystemChallengeFileProvider', () => {
     expect(sourceFile?.content).toContain('OrderService');
   });
 
-  it('rejects traversal slugs with ValidationError and missing slugs with NotFoundError', async () => {
-    const provider = new FilesystemChallengeFileProvider(tmpRoot);
-    await expect(provider.loadFiles('../etc', [])).rejects.toThrow(ValidationError);
-    await expect(provider.loadFiles('a/b', [])).rejects.toThrow(ValidationError);
-    await expect(provider.loadFiles('unknown-slug', [])).rejects.toThrow(NotFoundError);
+  it('rejects traversal slugs, root symlink escapes, and missing slugs', async () => {
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cf-outside-'));
+    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET');
+    await fs.symlink(outsideDir, path.join(tmpRoot, 'symlink-escape'));
+
+    try {
+      const provider = new FilesystemChallengeFileProvider(tmpRoot);
+      await expect(provider.loadFiles('../etc', [])).rejects.toThrow(ValidationError);
+      await expect(provider.loadFiles('a/b', [])).rejects.toThrow(ValidationError);
+      await expect(provider.loadFiles('symlink-escape', [])).rejects.toThrow(ValidationError);
+      await expect(provider.loadFiles('unknown-slug', [])).rejects.toThrow(NotFoundError);
+    } finally {
+      await fs.rm(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -3,7 +3,7 @@ import { NotFoundError, ValidationError } from '../errors/app-error';
 import type { IChallengeRepository } from '../repositories/challenge-repository';
 import type { IChallengeFileProvider } from './challenge-file-provider';
 
-const SAFE_SLUG_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_SLUG_REGEX = /^[a-zA-Z0-9_-]{1,120}$/;
 
 export class ChallengeService {
   private readonly challengeRepo: IChallengeRepository;

@@ -17,6 +17,13 @@ export interface CreateSessionInput {
   challengeSlug: string;
   mode: SessionMode;
   oaAssessmentId: string | null;
+  timeLimitSec?: number | null;
+  expiresAt?: Date | null;
+}
+
+export interface SubmissionDetailRecord {
+  submission: SubmissionRecord;
+  finalGitDiff: string;
 }
 
 export interface CreateSubmissionAndMarkSubmittedInput {
@@ -36,6 +43,7 @@ export interface CreateSubmissionAndMarkSubmittedInput {
 export interface ISessionRepository {
   createSession(input: CreateSessionInput): Promise<SessionEntity>;
   findOwnedById(sessionId: string, userId: string): Promise<SessionEntity | null>;
+  findLatestSubmissionDetail?(sessionId: string): Promise<SubmissionDetailRecord | null>;
   submitSessionAtomically(
     input: CreateSubmissionAndMarkSubmittedInput
   ): Promise<SubmissionRecord>;
@@ -55,6 +63,8 @@ export class PrismaSessionRepository implements ISessionRepository {
         challengeId: input.challengeId,
         mode: input.mode,
         oaAssessmentId: input.oaAssessmentId,
+        timeLimitSec: input.timeLimitSec ?? null,
+        expiresAt: input.expiresAt ?? null,
         status: 'ACTIVE',
       },
       include: {
@@ -74,6 +84,7 @@ export class PrismaSessionRepository implements ISessionRepository {
       status: row.status as SessionStatus,
       lastFlushedSeqId: row.lastFlushedSeqId,
       startedAt: row.startedAt.toISOString(),
+      expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
       submittedAt: row.submittedAt ? row.submittedAt.toISOString() : null,
     };
   }
@@ -103,7 +114,43 @@ export class PrismaSessionRepository implements ISessionRepository {
       status: row.status as SessionStatus,
       lastFlushedSeqId: row.lastFlushedSeqId,
       startedAt: row.startedAt.toISOString(),
+      expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
       submittedAt: row.submittedAt ? row.submittedAt.toISOString() : null,
+    };
+  }
+
+  async findLatestSubmissionDetail(sessionId: string): Promise<SubmissionDetailRecord | null> {
+    const row = await this.prisma.submission.findFirst({
+      where: { sessionId },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!row) return null;
+    const astDiffSummary =
+      typeof row.astDiffSummary === 'object' &&
+      row.astDiffSummary !== null &&
+      !Array.isArray(row.astDiffSummary)
+        ? (row.astDiffSummary as unknown as AstDiffSummary)
+        : {
+            modifiedFunctions: [],
+            modifiedClasses: [],
+            complexityDelta: 0,
+            bannedViolations: [],
+            sanitizedDiff: '',
+          };
+    return {
+      finalGitDiff: row.finalGitDiff,
+      submission: {
+        id: row.id,
+        sessionId: row.sessionId,
+        executionStatus: row.executionStatus as ExecutionStatus,
+        deterministicPass: row.deterministicPass,
+        publicTestsPassed: row.publicTestsPassed,
+        hiddenTestsPassed: row.hiddenTestsPassed,
+        peakMemoryKb: row.peakMemoryKb,
+        cpuTimeUs: Number(row.cpuTimeUs),
+        astDiffSummary,
+        createdAt: row.createdAt.toISOString(),
+      },
     };
   }
 

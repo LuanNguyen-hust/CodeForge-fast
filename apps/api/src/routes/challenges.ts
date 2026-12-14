@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { ChallengeService } from '../services/challenge-service';
 
 const SlugParamsSchema = z.object({
-  slug: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid challenge slug'),
+  slug: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/, 'Invalid challenge slug'),
 });
 
 export async function registerChallengeRoutes(

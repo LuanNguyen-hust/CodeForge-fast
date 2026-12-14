@@ -117,7 +117,7 @@ export const ChallengeBriefSchema: z.ZodType<ChallengeBrief> = z.object({
 
 const ManifestSchema = z
   .object({
-    slug: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    slug: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/),
     title: z.string().trim().min(1),
     language: z.string().trim().min(1),
     difficulty: z.enum(['EASY', 'MEDIUM', 'HARD', 'STAFF']),

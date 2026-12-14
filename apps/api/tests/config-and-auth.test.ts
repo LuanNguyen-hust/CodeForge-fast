@@ -61,6 +61,25 @@ describe('loadApiConfig', () => {
         ALLOW_DEV_USER_HEADER: 'true',
       })
     ).toThrow();
+
+    expect(() =>
+      loadApiConfig({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
+        REDIS_URL: 'redis://localhost:6379',
+        AUTH_TOKEN_SECRET: SECRET,
+        ALLOW_DEV_USER_HEADER: 'false',
+        WORKER_RUNTIME: 'local',
+      })
+    ).toThrow();
+
+    expect(() =>
+      loadApiConfig({
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://user:pass@localhost:5432/db',
+        WORKER_DOCKER_IMAGE: '--privileged',
+      })
+    ).toThrow();
   });
 
   it('rejects missing DATABASE_URL or invalid numeric bounds', () => {

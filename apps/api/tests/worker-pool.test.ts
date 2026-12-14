@@ -1,9 +1,13 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { ExecutionStatus, type ExecutionRequest, type ExecutionResponse } from '@codeforge/shared-types';
 import { ServiceUnavailableError } from '../src/errors/app-error';
 import {
   buildDockerRunArgs,
+  LocalBinaryWorkerFactory,
   NdjsonProcessWorker,
   type IWorkerFactory,
   type IWorkerHandle,
@@ -49,6 +53,12 @@ describe('buildDockerRunArgs', () => {
     expect(args[args.indexOf('--pids-limit') + 1]).toBe('64');
     expect(args).toContain('--memory');
     expect(args[args.indexOf('--memory') + 1]).toBe('256m');
+    expect(args).toContain('--memory-swap');
+    expect(args[args.indexOf('--memory-swap') + 1]).toBe('256m');
+    expect(args).toContain('--init');
+    expect(args).toContain('--ipc');
+    expect(args[args.indexOf('--ipc') + 1]).toBe('none');
+    expect(args).toContain('--tmpfs');
     expect(args).toContain('--cap-drop');
     expect(args[args.indexOf('--cap-drop') + 1]).toBe('ALL');
     expect(args).toContain('--security-opt');
@@ -251,5 +261,121 @@ describe('WorkerPoolService', () => {
     expect(pool.getStats().idleCount).toBe(1);
 
     await pool.shutdown();
+  });
+
+  it('recovers pool capacity after transient replacement failure, enforces maxQueueSize, and supports single-use recycling', async () => {
+    let failSpawn = false;
+    const fake = createFakeFactory();
+    const flakyFactory: IWorkerFactory = {
+      async spawn(workerId: string) {
+        if (failSpawn) {
+          throw new Error('transient docker failure');
+        }
+        return fake.factory.spawn(workerId);
+      },
+    };
+
+    const pool = new WorkerPoolService(flakyFactory, {
+      poolSize: 1,
+      acquireTimeoutMs: 500,
+      executionTimeoutMs: 500,
+      maxQueueSize: 1,
+      recycleAfterExecute: true,
+    });
+    await pool.init();
+
+    // 1. Single-use recycleAfterExecute disposes healthy worker after execute() and replenishes standby
+    const first = await pool.execute(makeRequest('recycle-1'));
+    expect(first.status).toBe(ExecutionStatus.PASSED);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(fake.disposed).toHaveLength(1);
+    expect(pool.getStats().idleCount).toBe(1);
+
+    // 2. Transient spawn failure retries with backoff instead of permanently leaking pool capacity
+    failSpawn = true;
+    const held = await pool.acquire();
+    fake.handles.get(held.id)?.setHealthy(false);
+    await pool.release(held);
+    expect(pool.getStats().idleCount).toBe(0);
+
+    failSpawn = false;
+    await new Promise((r) => setTimeout(r, 400));
+    expect(pool.getStats().idleCount).toBe(1);
+
+    // 3. maxQueueSize bounds waiter heap growth with immediate 503
+    const busy = await pool.acquire();
+    const queued1 = pool.acquire();
+    await expect(pool.acquire()).rejects.toThrow(/saturated/i);
+    await pool.release(busy);
+    const q1Handle = await queued1;
+    await pool.release(q1Handle);
+
+    await pool.shutdown();
+  });
+
+  it('strips API secrets from LocalBinaryWorkerFactory child environment and enables hidden masking', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cf-local-env-'));
+    const probePath = path.join(tmpDir, 'probe-worker.js');
+    const prevDb = process.env.DATABASE_URL;
+    const prevSecret = process.env.AUTH_TOKEN_SECRET;
+    process.env.DATABASE_URL = 'postgresql://secret-db-creds';
+    process.env.AUTH_TOKEN_SECRET = 'super-secret-signing-key-value';
+    try {
+      await fs.writeFile(
+        probePath,
+        `#!${process.execPath}
+const hasMaskArg = process.argv.includes('--mask-hidden-output');
+console.log(JSON.stringify({ ready: true, worker: 'probe' }));
+process.stdin.once('data', () => {
+  console.log(JSON.stringify({
+    status: 'PASSED',
+    exitCode: 0,
+    stdout: JSON.stringify({
+      hasDb: 'DATABASE_URL' in process.env,
+      hasSecret: 'AUTH_TOKEN_SECRET' in process.env,
+      hasMaskArg,
+      maskEnv: process.env.CODEFORGE_MASK_HIDDEN_OUTPUT
+    }),
+    stderr: '',
+    outputTruncated: false,
+    peakMemoryKb: 100,
+    cpuTimeUs: 10,
+    passedCount: 1,
+    failedCount: 0
+  }));
+});
+`,
+        { mode: 0o755 }
+      );
+      const factory = new LocalBinaryWorkerFactory({
+        binaryPath: probePath,
+        workspacesRoot: '/tmp',
+        cgroupRoot: '/tmp',
+        startupTimeoutMs: 2000,
+        executionTimeoutMs: 2000,
+      });
+      const worker = await factory.spawn('probe-1');
+      try {
+        const res = await worker.execute(makeRequest('env-check'), 2000);
+        const info = JSON.parse(res.stdout) as {
+          hasDb: boolean;
+          hasSecret: boolean;
+          hasMaskArg: boolean;
+          maskEnv: string;
+        };
+        expect(info.hasDb).toBe(false);
+        expect(info.hasSecret).toBe(false);
+        expect(info.hasMaskArg).toBe(true);
+        expect(info.maskEnv).toBe('true');
+      } finally {
+        await worker.dispose();
+      }
+    } finally {
+      if (prevDb === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = prevDb;
+      if (prevSecret === undefined) delete process.env.AUTH_TOKEN_SECRET;
+      else process.env.AUTH_TOKEN_SECRET = prevSecret;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

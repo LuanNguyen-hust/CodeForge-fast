@@ -10,7 +10,7 @@ const SessionIdParamsSchema = z.object({
 });
 
 const CreateSessionBodySchema = z.object({
-  challengeSlug: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid challenge slug'),
+  challengeSlug: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/, 'Invalid challenge slug'),
   mode: z.enum(['B2C_TRAIN', 'B2B_OA']).default('B2C_TRAIN'),
   oaAssessmentId: z.string().uuid().nullable().optional(),
 });
@@ -36,17 +36,30 @@ export async function registerSessionRoutes(
   app: FastifyInstance,
   deps: SessionRouteDeps
 ): Promise<void> {
-  app.post('/api/sessions', async (request, reply) => {
-    const user = deps.authVerifier.verify(request.headers);
-    const body = CreateSessionBodySchema.parse(request.body);
-    const session = await deps.sessionService.createSession({
-      userId: user.userId,
-      challengeSlug: body.challengeSlug,
-      mode: body.mode,
-      oaAssessmentId: body.oaAssessmentId ?? null,
-    });
-    return reply.code(201).send(session);
-  });
+  const patchBodyLimit = Math.min(deps.config.maxPatchBytes * 2 + 65_536, 20_971_520);
+
+  app.post(
+    '/api/sessions',
+    {
+      config: {
+        rateLimit: {
+          max: Math.max(deps.config.runRateLimitMax, 120),
+          timeWindow: 60_000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const user = deps.authVerifier.verify(request.headers);
+      const body = CreateSessionBodySchema.parse(request.body);
+      const session = await deps.sessionService.createSession({
+        userId: user.userId,
+        challengeSlug: body.challengeSlug,
+        mode: body.mode,
+        oaAssessmentId: body.oaAssessmentId ?? null,
+      });
+      return reply.code(201).send(session);
+    }
+  );
 
   app.get('/api/sessions/:id', async (request, reply) => {
     const user = deps.authVerifier.verify(request.headers);
@@ -55,17 +68,30 @@ export async function registerSessionRoutes(
     return reply.code(200).send(session);
   });
 
-  app.put('/api/sessions/:id/patch', async (request, reply) => {
-    const user = deps.authVerifier.verify(request.headers);
-    const { id } = SessionIdParamsSchema.parse(request.params);
-    const body = SavePatchBodySchema.parse(request.body);
-    const result = await deps.sessionService.syncPatch(id, user.userId, body.gitPatch);
-    return reply.code(200).send(result);
-  });
+  app.put(
+    '/api/sessions/:id/patch',
+    {
+      bodyLimit: patchBodyLimit,
+      config: {
+        rateLimit: {
+          max: Math.max(deps.config.runRateLimitMax * 4, 240),
+          timeWindow: 60_000,
+        },
+      },
+    },
+    async (request, reply) => {
+      const user = deps.authVerifier.verify(request.headers);
+      const { id } = SessionIdParamsSchema.parse(request.params);
+      const body = SavePatchBodySchema.parse(request.body);
+      const result = await deps.sessionService.syncPatch(id, user.userId, body.gitPatch);
+      return reply.code(200).send(result);
+    }
+  );
 
   app.post(
     '/api/sessions/:id/run',
     {
+      bodyLimit: patchBodyLimit,
       config: {
         rateLimit: {
           max: deps.config.runRateLimitMax,
@@ -85,6 +111,7 @@ export async function registerSessionRoutes(
   app.post(
     '/api/sessions/:id/submit',
     {
+      bodyLimit: patchBodyLimit,
       config: {
         rateLimit: {
           max: deps.config.submitRateLimitMax,

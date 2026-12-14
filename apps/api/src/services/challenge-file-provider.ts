@@ -7,7 +7,7 @@ export interface IChallengeFileProvider {
   loadFiles(slug: string, bannedPaths: string[]): Promise<ChallengeFile[]>;
 }
 
-const SAFE_SLUG_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_SLUG_REGEX = /^[a-zA-Z0-9_-]{1,120}$/;
 
 export const DEFAULT_EXCLUDED_ENTRY_PREFIXES: readonly string[] = [
   'hidden_tests/',
@@ -25,15 +25,38 @@ export const DEFAULT_EXCLUDED_ENTRY_PREFIXES: readonly string[] = [
   '.gitignore',
 ];
 
+function normalizeRelPattern(raw: string): string {
+  return raw
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '');
+}
+
 function matchesPrefix(relPath: string, prefixes: readonly string[]): boolean {
-  for (const prefix of prefixes) {
+  const normRel = normalizeRelPattern(relPath);
+  const segments = normRel.split('/');
+  for (const rawPrefix of prefixes) {
+    const prefix = normalizeRelPattern(rawPrefix);
     if (!prefix) continue;
-    if (prefix.endsWith('/')) {
-      const dir = prefix.slice(0, -1);
-      if (relPath === dir || relPath.startsWith(prefix)) {
-        return true;
-      }
-    } else if (relPath === prefix || relPath.startsWith(`${prefix}/`)) {
+    const isDirRule = prefix.endsWith('/');
+    const trimmed = isDirRule ? prefix.slice(0, -1) : prefix;
+    if (!trimmed) continue;
+
+    // Exact or directory-prefix match from challenge root
+    if (normRel === trimmed || normRel.startsWith(`${trimmed}/`)) {
+      return true;
+    }
+
+    // Segment-level exclusion for internal directories like nested src/__pycache__ or *.pyc
+    if (
+      !trimmed.includes('/') &&
+      (trimmed === '__pycache__' ||
+        trimmed === '.pytest_cache' ||
+        trimmed === 'node_modules' ||
+        trimmed === '.git' ||
+        trimmed === '.venv') &&
+      segments.includes(trimmed)
+    ) {
       return true;
     }
   }
@@ -63,8 +86,10 @@ export class FilesystemChallengeFileProvider implements IChallengeFileProvider {
       throw new ValidationError('Invalid challenge path');
     }
 
+    let realRootDir: string;
     let realChallengeDir: string;
     try {
+      realRootDir = await fs.realpath(this.challengesRoot);
       const stat = await fs.stat(challengeDir);
       if (!stat.isDirectory()) {
         throw new NotFoundError(`Challenge files not found for '${slug}'`);
@@ -75,9 +100,14 @@ export class FilesystemChallengeFileProvider implements IChallengeFileProvider {
       throw new NotFoundError(`Challenge files not found for '${slug}'`);
     }
 
+    const realRel = path.relative(realRootDir, realChallengeDir);
+    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new ValidationError('Invalid challenge symlink escape detected');
+    }
+
     const files: ChallengeFile[] = [];
     await this.walkDirectory(realChallengeDir, realChallengeDir, bannedPaths, files);
-    files.sort((a, b) => a.path.localeCompare(b.path));
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     return files;
   }
 
@@ -96,7 +126,7 @@ export class FilesystemChallengeFileProvider implements IChallengeFileProvider {
       const absPath = path.join(currentDir, entry.name);
       const relPath = path.relative(rootRealDir, absPath).split(path.sep).join('/');
 
-      if (matchesPrefix(relPath, this.excludedPrefixes)) {
+      if (entry.name.endsWith('.pyc') || matchesPrefix(relPath, this.excludedPrefixes)) {
         continue;
       }
 

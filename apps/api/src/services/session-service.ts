@@ -32,19 +32,30 @@ export class SessionService {
       throw new NotFoundError(`Challenge '${params.challengeSlug}' not found`);
     }
 
+    const now = new Date();
+    const timeLimitSec =
+      params.mode === 'B2B_OA' ? (challenge.brief?.estimatedMinutes ?? 45) * 60 : null;
+    const expiresAt =
+      timeLimitSec !== null ? new Date(now.getTime() + timeLimitSec * 1000) : null;
+
     const session = await this.sessionRepo.createSession({
       userId: params.userId,
       challengeId: challenge.id,
       challengeSlug: challenge.slug,
       mode: params.mode,
       oaAssessmentId: params.oaAssessmentId ?? null,
+      timeLimitSec,
+      expiresAt,
     });
 
     await this.patchStore.initPatch(session.id);
 
     return {
       ...session,
+      expiresAt: session.expiresAt ?? (expiresAt ? expiresAt.toISOString() : null),
+      serverNow: now.toISOString(),
       currentPatch: '',
+      latestSubmission: null,
     };
   }
 
@@ -53,10 +64,20 @@ export class SessionService {
     if (!session) {
       throw new NotFoundError('Session not found');
     }
-    const currentPatch = (await this.patchStore.getPatch(session.id)) ?? '';
+    const latestDetail =
+      session.status !== 'ACTIVE' && this.sessionRepo.findLatestSubmissionDetail
+        ? await this.sessionRepo.findLatestSubmissionDetail(session.id)
+        : null;
+    const redisPatch = await this.patchStore.getPatch(session.id);
+    const currentPatch =
+      session.status !== 'ACTIVE' && latestDetail
+        ? latestDetail.finalGitDiff
+        : (redisPatch ?? '');
     return {
       ...session,
+      serverNow: new Date().toISOString(),
       currentPatch,
+      latestSubmission: latestDetail?.submission ?? null,
     };
   }
 
@@ -71,6 +92,9 @@ export class SessionService {
     }
     if (session.status !== 'ACTIVE') {
       throw new ConflictError('Cannot modify patch after session submission');
+    }
+    if (session.expiresAt && Date.now() > Date.parse(session.expiresAt)) {
+      throw new ConflictError('Assessment time limit has expired', 'SESSION_EXPIRED');
     }
 
     const { bytes } = await this.patchStore.savePatch(session.id, gitPatch);

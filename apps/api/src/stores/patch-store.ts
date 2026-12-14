@@ -1,4 +1,4 @@
-import { PayloadTooLargeError } from '../errors/app-error';
+import { PayloadTooLargeError, ServiceUnavailableError } from '../errors/app-error';
 
 export interface PatchStoreOptions {
   keyPrefix: string;
@@ -50,7 +50,11 @@ export class RedisPatchStore implements IPatchStore {
 
   async initPatch(sessionId: string, ttlSeconds?: number): Promise<void> {
     const ttl = ttlSeconds ?? this.options.defaultTtlSeconds;
-    await this.redis.set(this.keyFor(sessionId), '', 'EX', ttl);
+    try {
+      await this.redis.set(this.keyFor(sessionId), '', 'EX', ttl);
+    } catch {
+      throw new ServiceUnavailableError('Patch store unavailable');
+    }
   }
 
   async savePatch(
@@ -60,21 +64,37 @@ export class RedisPatchStore implements IPatchStore {
   ): Promise<{ bytes: number }> {
     const bytes = validateAndMeasurePatch(gitPatch, this.options.maxPatchBytes);
     const ttl = ttlSeconds ?? this.options.defaultTtlSeconds;
-    await this.redis.set(this.keyFor(sessionId), gitPatch, 'EX', ttl);
+    try {
+      await this.redis.set(this.keyFor(sessionId), gitPatch, 'EX', ttl);
+    } catch {
+      throw new ServiceUnavailableError('Patch store unavailable');
+    }
     return { bytes };
   }
 
   async getPatch(sessionId: string): Promise<string | null> {
-    return this.redis.get(this.keyFor(sessionId));
+    try {
+      return await this.redis.get(this.keyFor(sessionId));
+    } catch {
+      throw new ServiceUnavailableError('Patch store unavailable');
+    }
   }
 
   async deletePatch(sessionId: string): Promise<void> {
-    await this.redis.del(this.keyFor(sessionId));
+    try {
+      await this.redis.del(this.keyFor(sessionId));
+    } catch {
+      throw new ServiceUnavailableError('Patch store unavailable');
+    }
   }
 
   async ping(): Promise<boolean> {
-    const pong = await this.redis.ping();
-    return pong === 'PONG';
+    try {
+      const pong = await this.redis.ping();
+      return pong === 'PONG';
+    } catch {
+      return false;
+    }
   }
 }
 

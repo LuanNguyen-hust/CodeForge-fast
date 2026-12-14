@@ -50,12 +50,17 @@ model Session {
   oaAssessmentId    String?          @map("oa_assessment_id") @db.Uuid
   status            SessionStatus    @default(ACTIVE)
   lastFlushedSeqId  Int              @default(0) @map("last_flushed_seq_id")
+  timeLimitSec      Int?             @map("time_limit_sec")
   startedAt         DateTime         @default(now()) @map("started_at") @db.Timestamptz
+  expiresAt         DateTime?        @map("expires_at") @db.Timestamptz
   submittedAt       DateTime?        @map("submitted_at") @db.Timestamptz
   challenge         Challenge        @relation(fields: [challengeId], references: [id])
   telemetryEvents   TelemetryEvent[]
   submissions       Submission[]
 
+  @@index([userId, status])
+  @@index([challengeId])
+  @@index([oaAssessmentId])
   @@map("sessions")
 }
 
@@ -69,13 +74,12 @@ model TelemetryEvent {
   session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
   @@unique([sessionId, seqId])
-  @@index([sessionId, seqId(sort: Asc)], map: "idx_telemetry_session_seq")
   @@map("telemetry_events")
 }
 
 model Submission {
   id                  String   @id @default(uuid()) @db.Uuid
-  sessionId           String   @map("session_id") @db.Uuid
+  sessionId           String   @unique @map("session_id") @db.Uuid
   finalGitDiff        String   @map("final_git_diff") @db.Text
   executionStatus     String   @map("execution_status") @db.VarChar(30)
   deterministicPass   Boolean  @map("deterministic_pass")

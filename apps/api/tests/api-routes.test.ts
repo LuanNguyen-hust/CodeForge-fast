@@ -87,9 +87,15 @@ class InMemoryChallengeRepository implements IChallengeRepository {
   }
 }
 
+interface InMemorySubmissionRow {
+  submission: SubmissionRecord;
+  finalGitDiff: string;
+}
+
 class InMemorySessionRepository implements ISessionRepository {
   public readonly sessions = new Map<string, SessionEntity>();
   public readonly submissions: SubmissionRecord[] = [];
+  private readonly submissionDetails = new Map<string, InMemorySubmissionRow>();
   public forceReadError = false;
 
   async createSession(input: CreateSessionInput): Promise<SessionEntity> {
@@ -103,6 +109,7 @@ class InMemorySessionRepository implements ISessionRepository {
       status: 'ACTIVE' as SessionStatus,
       lastFlushedSeqId: 0,
       startedAt: new Date().toISOString(),
+      expiresAt: input.expiresAt ? input.expiresAt.toISOString() : null,
       submittedAt: null,
     };
     this.sessions.set(entity.id, entity);
@@ -118,6 +125,10 @@ class InMemorySessionRepository implements ISessionRepository {
       return null;
     }
     return { ...found };
+  }
+
+  async findLatestSubmissionDetail(sessionId: string) {
+    return this.submissionDetails.get(sessionId) ?? null;
   }
 
   async submitSessionAtomically(
@@ -146,6 +157,10 @@ class InMemorySessionRepository implements ISessionRepository {
       createdAt: new Date().toISOString(),
     };
     this.submissions.push(record);
+    this.submissionDetails.set(input.sessionId, {
+      submission: record,
+      finalGitDiff: input.finalGitDiff,
+    });
     return record;
   }
 }
@@ -517,5 +532,133 @@ describe('Control Plane API Routes (M3.1–M3.4)', () => {
     });
     expect(errRes.statusCode).toBe(500);
     expect(errRes.body).not.toContain('SECRET_DB_INTERNAL_ERROR_DO_NOT_LEAK');
+  });
+
+  it('protects against SERVER_FAILURE submit burn, concurrent session run, expired OA writes, and dead worker pool health', async () => {
+    const app = createTestApp();
+
+    // 1. B2B_OA session sets server-side expiresAt and rejects expired edits/runs/submits
+    const oaCreated = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { challengeSlug: 'py-order-leak', mode: 'B2B_OA' },
+    });
+    expect(oaCreated.statusCode).toBe(201);
+    const oaSession = oaCreated.json();
+    expect(oaSession.expiresAt).toBeTruthy();
+
+    // Force expiration in past beyond submit grace window
+    const storedOa = sessionRepo.sessions.get(oaSession.id)!;
+    storedOa.expiresAt = new Date(Date.now() - 60_000).toISOString();
+
+    const expiredPatch = await app.inject({
+      method: 'PUT',
+      url: `/api/sessions/${oaSession.id}/patch`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { gitPatch: 'x' },
+    });
+    expect(expiredPatch.statusCode).toBe(409);
+    expect(expiredPatch.json().error).toBe('SESSION_EXPIRED');
+
+    const expiredSubmit = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${oaSession.id}/submit`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: {},
+    });
+    expect(expiredSubmit.statusCode).toBe(409);
+    expect(sessionRepo.submissions).toHaveLength(0);
+
+    // 2. SERVER_FAILURE on /submit must return 503 and leave session ACTIVE
+    const activeRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { challengeSlug: 'py-order-leak', mode: 'B2C_TRAIN' },
+    });
+    const activeId = activeRes.json().id as string;
+    const prevBehavior = workerBehavior;
+    workerBehavior = async () => ({
+      status: ExecutionStatus.SERVER_FAILURE,
+      exitCode: -1,
+      stdout: '',
+      stderr: 'worker crash',
+      outputTruncated: false,
+      peakMemoryKb: 0,
+      cpuTimeUs: 0,
+      passedCount: 0,
+      failedCount: 0,
+    });
+
+    const srvFailSubmit = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${activeId}/submit`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { gitPatch: '--- a/x\n+++ b/x\n' },
+    });
+    expect(srvFailSubmit.statusCode).toBe(503);
+    expect(sessionRepo.sessions.get(activeId)?.status).toBe('ACTIVE');
+    expect(sessionRepo.submissions).toHaveLength(0);
+
+    // 3. Concurrent execution on same session returns 409 Conflict
+    workerBehavior = async (req) => {
+      await new Promise((r) => setTimeout(r, 60));
+      return prevBehavior(req);
+    };
+    const [r1, r2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: `/api/sessions/${activeId}/run`,
+        headers: { authorization: `Bearer ${ownerToken}` },
+        payload: {},
+      }),
+      app.inject({
+        method: 'POST',
+        url: `/api/sessions/${activeId}/run`,
+        headers: { authorization: `Bearer ${ownerToken}` },
+        payload: {},
+      }),
+    ]);
+    expect([r1.statusCode, r2.statusCode].sort()).toEqual([200, 409]);
+
+    // 4. GET /api/sessions/:id returns latestSubmission and finalGitDiff even after Redis TTL expiry
+    workerBehavior = async () => ({
+      status: ExecutionStatus.FAILED,
+      exitCode: 1,
+      stdout: '1 failed',
+      stderr: '',
+      outputTruncated: false,
+      peakMemoryKb: 2048,
+      cpuTimeUs: 500,
+      passedCount: 1,
+      failedCount: 1,
+      publicPassedCount: 1,
+      publicFailedCount: 0,
+      hiddenPassedCount: 0,
+      hiddenFailedCount: 1,
+    });
+    const failedSubmit = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/${activeId}/submit`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { gitPatch: '--- a/src/order_service.py\n+++ b/src/order_service.py\n' },
+    });
+    expect(failedSubmit.statusCode).toBe(200);
+    await patchStore.deletePatch(activeId);
+    const refreshed = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/${activeId}`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(refreshed.statusCode).toBe(200);
+    expect(refreshed.json().latestSubmission?.executionStatus).toBe('FAILED');
+    expect(refreshed.json().latestSubmission?.deterministicPass).toBe(false);
+    expect(refreshed.json().currentPatch).toContain('order_service.py');
+
+    // 5. /health returns 503 when worker pool has 0 live workers
+    await workerPool.shutdown();
+    const deadHealth = await app.inject({ method: 'GET', url: '/health' });
+    expect(deadHealth.statusCode).toBe(503);
   });
 });

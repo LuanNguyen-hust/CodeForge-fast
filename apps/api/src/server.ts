@@ -21,7 +21,16 @@ async function main(): Promise<void> {
   const redis = new Redis(config.redisUrl, {
     maxRetriesPerRequest: 2,
     enableReadyCheck: true,
+    connectTimeout: 2000,
+    commandTimeout: 3000,
   });
+  redis.on('error', (err) => {
+    console.error('Redis client error:', err.message);
+  });
+
+  if (config.workerRuntime === 'docker') {
+    await DockerWorkerFactory.reapManagedContainers();
+  }
 
   const workerFactory: IWorkerFactory =
     config.workerRuntime === 'docker'
@@ -45,6 +54,7 @@ async function main(): Promise<void> {
     poolSize: config.workerPoolSize,
     acquireTimeoutMs: config.workerAcquireTimeoutMs,
     executionTimeoutMs: config.workerExecutionTimeoutMs,
+    recycleAfterExecute: config.workerRuntime === 'docker',
   });
 
   await prisma.$connect();
@@ -72,13 +82,27 @@ async function main(): Promise<void> {
     enableLogging: config.nodeEnv !== 'test',
   });
 
-  const shutdown = async (signal: string) => {
-    app.log.info(`Shutting down on ${signal}`);
-    await app.close();
-    await workerPool.shutdown();
-    await redis.quit();
-    await prisma.$disconnect();
-    process.exit(0);
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (signal: string): Promise<void> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+    shutdownPromise = (async () => {
+      const hardTimeout = setTimeout(() => {
+        console.error(`Forced exit after shutdown timeout on ${signal}`);
+        process.exit(1);
+      }, 15_000);
+      hardTimeout.unref();
+
+      app.log.info(`Shutting down on ${signal}`);
+      await app.close().catch((err) => console.error('Error closing Fastify app:', err));
+      await workerPool.shutdown().catch((err) => console.error('Error shutting down worker pool:', err));
+      await redis.quit().catch(() => redis.disconnect());
+      await prisma.$disconnect().catch((err) => console.error('Error disconnecting Prisma:', err));
+      clearTimeout(hardTimeout);
+      process.exit(0);
+    })();
+    return shutdownPromise;
   };
 
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

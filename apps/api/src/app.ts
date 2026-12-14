@@ -31,20 +31,36 @@ export interface AppDependencies {
 
 export function buildApp(deps: AppDependencies): FastifyInstance {
   const app = Fastify({
-    logger: deps.enableLogging ?? false,
-    // Allow slight JSON envelope headroom above MAX_PATCH_BYTES so PatchStore enforces exact UTF-8 cap with 413.
-    bodyLimit: deps.config.maxPatchBytes + 65_536,
+    trustProxy: deps.config.trustProxy,
+    logger: deps.enableLogging
+      ? {
+          redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["x-user-id"]'],
+        }
+      : false,
+    bodyLimit: 65_536,
   });
 
   app.register(cors, {
     origin: deps.config.corsOrigins.length > 0 ? deps.config.corsOrigins : false,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-User-Id'],
+    allowedHeaders: deps.config.allowDevUserHeader
+      ? ['Content-Type', 'Authorization', 'X-User-Id']
+      : ['Content-Type', 'Authorization'],
+    exposedHeaders: ['Retry-After'],
   });
 
   app.register(rateLimit, {
-    global: false,
+    global: true,
+    max: Math.max(deps.config.runRateLimitMax * 2, 300),
+    timeWindow: 60_000,
+    keyGenerator: (request) => {
+      try {
+        return `user:${deps.authVerifier.verify(request.headers).userId}`;
+      } catch {
+        return `ip:${request.ip}`;
+      }
+    },
   });
 
   app.addHook('onSend', async (_request, reply) => {

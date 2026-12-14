@@ -19,6 +19,7 @@ const RawEnvSchema = z
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().min(1).max(65535).default(3001),
     HOST: z.string().min(1).default('0.0.0.0'),
+    TRUST_PROXY: BooleanFlagSchema,
     DATABASE_URL: z.string().min(1),
     REDIS_URL: z.string().min(1).default('redis://localhost:6379'),
     CHALLENGES_ROOT: z
@@ -36,7 +37,10 @@ const RawEnvSchema = z
     PATCH_TTL_SECONDS: z.coerce.number().int().positive().default(86400),
     MAX_PATCH_BYTES: z.coerce.number().int().min(1024).max(10_485_760).default(262_144),
     WORKER_RUNTIME: z.enum(['docker', 'local']).default('docker'),
-    WORKER_DOCKER_IMAGE: z.string().min(1).default('codeforge-worker:latest'),
+    WORKER_DOCKER_IMAGE: z
+      .string()
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,254}$/, 'Invalid WORKER_DOCKER_IMAGE')
+      .default('codeforge-worker:latest'),
     WORKER_BINARY_PATH: z
       .string()
       .min(1)
@@ -46,10 +50,10 @@ const RawEnvSchema = z
     WORKER_POOL_SIZE: z.coerce.number().int().min(1).max(64).default(2),
     WORKER_ACQUIRE_TIMEOUT_MS: z.coerce.number().int().min(100).max(60_000).default(5000),
     WORKER_STARTUP_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(10_000),
-    WORKER_EXECUTION_TIMEOUT_MS: z.coerce.number().int().min(500).max(120_000).default(15_000),
-    WORKER_MEMORY_MB: z.coerce.number().int().min(64).max(4096).default(256),
+    WORKER_EXECUTION_TIMEOUT_MS: z.coerce.number().int().min(500).max(120_000).default(25_000),
+    WORKER_MEMORY_MB: z.coerce.number().int().min(64).max(4096).default(512),
     WORKER_CPUS: z.coerce.number().positive().max(16).default(1.0),
-    WORKER_PIDS_LIMIT: z.coerce.number().int().min(8).max(1024).default(64),
+    WORKER_PIDS_LIMIT: z.coerce.number().int().min(8).max(1024).default(96),
     RUN_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(30),
     RUN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
     SUBMIT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
@@ -75,6 +79,13 @@ const RawEnvSchema = z
           message: 'AUTH_TOKEN_SECRET must be a strong >=32 char secret in production',
         });
       }
+      if (data.WORKER_RUNTIME === 'local') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['WORKER_RUNTIME'],
+          message: 'WORKER_RUNTIME=local is forbidden in production; use docker',
+        });
+      }
     }
   });
 
@@ -82,6 +93,7 @@ export interface ApiConfig {
   nodeEnv: 'development' | 'test' | 'production';
   port: number;
   host: string;
+  trustProxy: boolean;
   databaseUrl: string;
   redisUrl: string;
   challengesRoot: string;
@@ -120,6 +132,7 @@ export function loadApiConfig(rawEnv: Record<string, string | undefined> = proce
     nodeEnv: parsed.NODE_ENV,
     port: parsed.PORT,
     host: parsed.HOST,
+    trustProxy: parsed.TRUST_PROXY ?? false,
     databaseUrl: parsed.DATABASE_URL,
     redisUrl: parsed.REDIS_URL,
     challengesRoot: path.resolve(parsed.CHALLENGES_ROOT),

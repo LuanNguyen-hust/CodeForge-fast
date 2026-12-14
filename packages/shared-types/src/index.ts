@@ -161,8 +161,11 @@ export interface SessionSummary {
   status: SessionStatus;
   lastFlushedSeqId: number;
   startedAt: string;
+  expiresAt?: string | null;
+  serverNow?: string;
   submittedAt: string | null;
   currentPatch?: string;
+  latestSubmission?: SubmissionRecord | null;
 }
 
 export interface SubmissionRecord {
