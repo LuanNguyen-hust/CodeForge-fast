@@ -403,4 +403,145 @@ describe('createWorkspaceStore & selectors', () => {
     expect(store.getState().session).toBeNull();
     expect(store.getState().challenge).toBeNull();
   });
+
+  it('flushes semantic telemetry before runCode, forwards expectedLastSeqId on submitSolution, and clears WAL on success', async () => {
+    const callOrder: string[] = [];
+    const walMap = new Map<string, string>();
+    const telemetryStorage = {
+      getItem: vi.fn((k: string) => walMap.get(k) ?? null),
+      setItem: vi.fn((k: string, v: string) => {
+        walMap.set(k, v);
+      }),
+      removeItem: vi.fn((k: string) => {
+        walMap.delete(k);
+      }),
+    };
+
+    const ingestTelemetry = vi.fn(async (req) => {
+      callOrder.push(`telemetry:${req.events.map((e: { eventType: string }) => e.eventType).join(',')}`);
+      return {
+        accepted: req.events.length,
+        sessionId: req.sessionId,
+        highestSeqId: req.events[req.events.length - 1].seqId,
+        receivedAt: '2026-12-17T00:00:00.000Z',
+      };
+    });
+
+    const api = makeMockApi({
+      ingestTelemetry,
+      runPublicTests: vi.fn(async () => {
+        callOrder.push('runPublicTests');
+        return makeOkExecution(1);
+      }),
+      submitSolution: vi.fn(async () => {
+        callOrder.push('submitSolution');
+        const exec = makeOkExecution(2);
+        return {
+          submission: {
+            id: 'sub-1',
+            sessionId: 'sess-1',
+            executionStatus: ExecutionStatus.PASSED,
+            deterministicPass: true,
+            publicTestsPassed: 0,
+            hiddenTestsPassed: 2,
+            peakMemoryKb: 2048,
+            cpuTimeUs: 1000,
+            astDiffSummary: exec.astSummary!,
+            createdAt: '2026-12-17T00:01:00.000Z',
+          },
+          execution: exec,
+          telemetryBarrier: {
+            expectedClientSeqId: 5,
+            flushedClientSeqId: 5,
+            satisfied: true,
+            waitMs: 5,
+            telemetryIncomplete: false,
+          },
+        } satisfies SubmitSolutionResponse;
+      }),
+    });
+
+    const store = createWorkspaceStore({ apiClient: api, config, telemetryStorage });
+    await store.getState().openChallengeWorkspace({ challengeSlug: 'py-order-leak' });
+
+    // Read-only paste is ignored (zero telemetry mutation)
+    store.getState().recordEditorPaste('pyproject.toml', 250);
+
+    // Valid file focus + view mode + edit + paste
+    store.getState().selectFile('public_tests/test_a.py');
+    store.getState().setEditorViewMode('diff');
+    store.getState().updateFileContent('src/order_service.py', 'def solve():\n    return True\n');
+    store.getState().recordEditorPaste('src/order_service.py', 42);
+
+    // No network calls yet in B2C_TRAIN until causal runCode flush
+    expect(ingestTelemetry).not.toHaveBeenCalled();
+
+    await store.getState().runCode();
+    expect(callOrder[0]).toMatch(/^telemetry:/);
+    expect(callOrder[1]).toBe('runPublicTests');
+    expect(ingestTelemetry).toHaveBeenCalledTimes(1);
+
+    // Lifecycle + edit before submitSolution
+    store.getState().recordLifecycleState('ACTIVE', 'resume-work');
+    store.getState().updateFileContent('src/order_service.py', 'def solve():\n    return 42\n');
+
+    await store.getState().submitSolution();
+    expect(ingestTelemetry).toHaveBeenCalledTimes(2);
+    expect(callOrder[2]).toMatch(/^telemetry:/);
+    expect(callOrder[3]).toBe('submitSolution');
+
+    // submitSolution received expectedLastSeqId > 0
+    const submitArgs = (api.submitSolution as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(submitArgs[3]).toEqual({ expectedLastSeqId: expect.any(Number) });
+    expect(submitArgs[3].expectedLastSeqId).toBeGreaterThan(0);
+
+    // WAL cleared after successful submission
+    expect(walMap.has('codeforge:telemetry:v1:sess-1')).toBe(false);
+
+    // Post-submit paste / lifecycle does not trigger new telemetry
+    store.getState().recordEditorPaste('src/order_service.py', 500);
+    store.getState().recordLifecycleState('HIDDEN', 'visibilitychange');
+    expect(ingestTelemetry).toHaveBeenCalledTimes(2);
+
+    store.getState().dispose();
+  });
+
+  it('never blocks runCode when telemetry fails and preserves WAL if submitSolution fails', async () => {
+    const walMap = new Map<string, string>();
+    const telemetryStorage = {
+      getItem: (k: string) => walMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        walMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        walMap.delete(k);
+      },
+    };
+
+    const api = makeMockApi({
+      ingestTelemetry: vi.fn(async () => {
+        throw new ApiClientError(500, 'TELEMETRY_DOWN', 'Telemetry DB offline');
+      }),
+      submitSolution: vi.fn(async () => {
+        throw new ApiClientError(503, 'POOL_EXHAUSTED', 'Sandbox busy');
+      }),
+    });
+
+    const store = createWorkspaceStore({ apiClient: api, config, telemetryStorage });
+    await store.getState().openChallengeWorkspace({ challengeSlug: 'py-order-leak' });
+    store.getState().updateFileContent('src/order_service.py', 'def solve():\n    return True\n');
+
+    // runCode succeeds even though ingestTelemetry threw 500
+    const exec = await store.getState().runCode();
+    expect(exec?.status).toBe(ExecutionStatus.PASSED);
+    expect(walMap.has('codeforge:telemetry:v1:sess-1')).toBe(true);
+
+    // Failed submitSolution keeps session ACTIVE and preserves telemetry WAL
+    const sub = await store.getState().submitSolution();
+    expect(sub).toBeNull();
+    expect(store.getState().session?.status).toBe('ACTIVE');
+    expect(walMap.has('codeforge:telemetry:v1:sess-1')).toBe(true);
+
+    store.getState().dispose();
+  });
 });

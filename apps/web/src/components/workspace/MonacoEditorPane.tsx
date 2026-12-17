@@ -19,10 +19,22 @@ import {
 import type { CodeForgeTheme } from '../../hooks/use-theme';
 import type { WorkspaceFileBuffer } from '../../store/workspace-store';
 
+export interface MonacoPasteEventLike {
+  range: {
+    startLineNumber: number;
+    endLineNumber: number;
+    startColumn: number;
+    endColumn: number;
+  };
+}
+
 export interface MonacoStandaloneEditorLike extends IMonacoEditor {
   onDidChangeCursorPosition(
     listener: (e: { position: { lineNumber: number; column: number } }) => void
   ): IMonacoDisposable;
+  onDidPaste?: (
+    listener: (e: MonacoPasteEventLike) => void
+  ) => IMonacoDisposable;
   addCommand(keybinding: number, handler: () => void): string | null;
   dispose(): void;
 }
@@ -60,6 +72,7 @@ export interface MonacoEditorPaneProps {
   theme: CodeForgeTheme;
   onSelectDiffPath: (path: string) => void;
   onUpdateFileContent: (path: string, content: string) => void;
+  onEditorPaste?: (path: string, pastedChars: number) => void;
   onCursorChange: (line: number, column: number) => void;
   onRunShortcut: () => void;
   onToggleSidebarShortcut: () => void;
@@ -79,6 +92,7 @@ export function MonacoEditorPane({
   theme,
   onSelectDiffPath,
   onUpdateFileContent,
+  onEditorPaste,
   onCursorChange,
   onRunShortcut,
   onToggleSidebarShortcut,
@@ -95,6 +109,10 @@ export function MonacoEditorPane({
 
   const onUpdateRef = useRef(onUpdateFileContent);
   onUpdateRef.current = onUpdateFileContent;
+  const onPasteRef = useRef(onEditorPaste);
+  onPasteRef.current = onEditorPaste;
+  const activeFilePathRef = useRef(activeFilePath);
+  activeFilePathRef.current = activeFilePath;
   const onCursorRef = useRef(onCursorChange);
   onCursorRef.current = onCursorChange;
   const onRunRef = useRef(onRunShortcut);
@@ -230,6 +248,24 @@ export function MonacoEditorPane({
       onCursorRef.current(e.position.lineNumber, e.position.column);
     });
 
+    const pasteDisposable =
+      editor.onDidPaste?.((e) => {
+        const targetPath = activeFilePathRef.current;
+        if (!targetPath || !onPasteRef.current) return;
+        const model = editor.getModel();
+        let pastedChars = 0;
+        if (model?.getValueInRange) {
+          pastedChars = model.getValueInRange(e.range).length;
+        } else {
+          const lineSpan = Math.max(0, e.range.endLineNumber - e.range.startLineNumber);
+          const colSpan = Math.max(0, e.range.endColumn - e.range.startColumn);
+          pastedChars = lineSpan > 0 ? lineSpan * 20 + colSpan : colSpan;
+        }
+        if (pastedChars > 0) {
+          onPasteRef.current(targetPath, pastedChars);
+        }
+      }) ?? null;
+
     if (isFreshMount || editor.getModel() !== manager.getModifiedModel(activeFilePath)) {
       manager.activateFile(editor, activeFilePath);
       const pos = editor.getPosition?.();
@@ -242,6 +278,7 @@ export function MonacoEditorPane({
 
     return () => {
       cursorDisposable?.dispose();
+      pasteDisposable?.dispose();
     };
   }, [monacoReady, editorViewMode, activeFilePath, activeFileReadOnly, canEdit]);
 

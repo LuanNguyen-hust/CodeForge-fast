@@ -250,4 +250,196 @@ describe('FetchCodeForgeApiClient', () => {
       code: 'INVALID_RESPONSE',
     });
   });
+
+  it('dispatches ingestTelemetry with keepalive + auth headers and parses telemetryBarrier on submitSolution', async () => {
+    const seen: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      keepalive?: boolean;
+      body?: string;
+    }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seen.push({
+        url,
+        method: init?.method ?? 'GET',
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        keepalive: init?.keepalive,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+
+      if (url.endsWith('/api/v1/telemetry')) {
+        return new Response(
+          JSON.stringify({
+            accepted: 1,
+            sessionId: 'sess-1',
+            highestSeqId: 4,
+            receivedAt: '2026-12-17T00:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/sessions/sess%2F1/telemetry')) {
+        return new Response(
+          JSON.stringify({
+            sessionId: 'sess/1',
+            lastFlushedSeqId: 4,
+            events: [
+              {
+                id: 'evt-1',
+                sessionId: 'sess/1',
+                source: 'CLIENT',
+                seqId: 4,
+                eventType: 'FILE_FOCUS',
+                clientTs: '2026-12-17T00:00:00.000Z',
+                receivedAt: '2026-12-17T00:00:00.100Z',
+                clockSkewMs: 100,
+                payload: { filePath: 'src/a.py' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          submission: {
+            id: 'sub-1',
+            sessionId: 'sess-1',
+            executionStatus: ExecutionStatus.PASSED,
+            deterministicPass: true,
+            publicTestsPassed: 1,
+            hiddenTestsPassed: 2,
+            peakMemoryKb: 1024,
+            cpuTimeUs: 500,
+            astDiffSummary: {
+              modifiedFunctions: ['solve'],
+              modifiedClasses: [],
+              complexityDelta: 0,
+              locDelta: 1,
+              bannedViolations: [],
+              sanitizedDiff: '',
+            },
+            createdAt: '2026-12-17T00:01:00.000Z',
+          },
+          execution: {
+            status: ExecutionStatus.PASSED,
+            exitCode: 0,
+            stdout: '3 passed',
+            stderr: '',
+            outputTruncated: false,
+            peakMemoryKb: 1024,
+            cpuTimeUs: 500,
+            passedCount: 3,
+            failedCount: 0,
+          },
+          telemetryBarrier: {
+            expectedClientSeqId: 4,
+            flushedClientSeqId: 4,
+            satisfied: true,
+            waitMs: 12,
+            telemetryIncomplete: false,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+      getAuthHeaders: () => ({ Authorization: 'Bearer tok-telemetry' }),
+    });
+
+    const ingestRes = await client.ingestTelemetry(
+      {
+        sessionId: 'sess-1',
+        events: [
+          {
+            seqId: 4,
+            eventType: 'FILE_FOCUS',
+            clientTs: '2026-12-17T00:00:00.000Z',
+            payload: { filePath: 'src/a.py' },
+          },
+        ],
+      },
+      { keepalive: true }
+    );
+    expect(ingestRes).toEqual({
+      accepted: 1,
+      sessionId: 'sess-1',
+      highestSeqId: 4,
+      receivedAt: '2026-12-17T00:00:00.000Z',
+    });
+    expect(seen[0].url).toBe('http://localhost:3001/api/v1/telemetry');
+    expect(seen[0].method).toBe('POST');
+    expect(seen[0].keepalive).toBe(true);
+    expect(seen[0].headers.Authorization).toBe('Bearer tok-telemetry');
+
+    const sessionTelemetry = await client.getSessionTelemetry('sess/1');
+    expect(sessionTelemetry.lastFlushedSeqId).toBe(4);
+    expect(sessionTelemetry.events).toHaveLength(1);
+
+    // submitSolution forwards expectedLastSeqId > 0 and parses telemetryBarrier
+    const submitRes = await client.submitSolution('sess-1', 'patch-diff', undefined, {
+      expectedLastSeqId: 4,
+    });
+    expect(JSON.parse(seen[2].body!)).toEqual({
+      gitPatch: 'patch-diff',
+      expectedLastSeqId: 4,
+    });
+    expect(submitRes.telemetryBarrier).toEqual({
+      expectedClientSeqId: 4,
+      flushedClientSeqId: 4,
+      satisfied: true,
+      waitMs: 12,
+      telemetryIncomplete: false,
+    });
+
+    // submitSolution omits expectedLastSeqId when <= 0
+    await client.submitSolution('sess-1', undefined, undefined, { expectedLastSeqId: 0 });
+    expect(JSON.parse(seen[3].body!)).toEqual({});
+  });
+
+  it('maps ingestTelemetry HTTP errors (409/500) and invalid responses to ApiClientError', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'SESSION_SUBMITTED', message: 'Session locked' }), {
+          status: 409,
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ bad: 'shape' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(
+      client.ingestTelemetry({ sessionId: 'sess-1', events: [] })
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'SESSION_SUBMITTED',
+      message: 'Session locked',
+    });
+
+    await expect(
+      client.ingestTelemetry({ sessionId: 'sess-1', events: [] })
+    ).rejects.toMatchObject({
+      statusCode: 502,
+      code: 'INVALID_RESPONSE',
+    });
+  });
 });

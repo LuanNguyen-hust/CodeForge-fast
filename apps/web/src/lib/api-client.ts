@@ -6,7 +6,10 @@ import {
   type ExecutionResponse,
   type SessionMode,
   type SessionSummary,
+  type SessionTelemetryResponse,
   type SubmitSolutionResponse,
+  type TelemetryIngestRequest,
+  type TelemetryIngestResponse,
 } from '@codeforge/shared-types';
 
 export class ApiClientError extends Error {
@@ -57,8 +60,17 @@ export interface ICodeForgeApiClient {
   submitSolution(
     sessionId: string,
     inlinePatch?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { expectedLastSeqId?: number }
   ): Promise<SubmitSolutionResponse>;
+  ingestTelemetry?(
+    request: TelemetryIngestRequest,
+    options?: { signal?: AbortSignal; keepalive?: boolean }
+  ): Promise<TelemetryIngestResponse>;
+  getSessionTelemetry?(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<SessionTelemetryResponse>;
 }
 
 const ErrorEnvelopeSchema = z.object({
@@ -158,9 +170,51 @@ const ExecutionResponseSchema = z.object({
   astSummary: AstSummarySchema.optional(),
 });
 
+const TelemetryBarrierStatusSchema = z.object({
+  expectedClientSeqId: z.number().int(),
+  flushedClientSeqId: z.number().int(),
+  satisfied: z.boolean(),
+  waitMs: z.number(),
+  telemetryIncomplete: z.boolean(),
+});
+
 const SubmitSolutionResponseSchema = z.object({
   submission: SubmissionRecordSchema,
   execution: ExecutionResponseSchema,
+  telemetryBarrier: TelemetryBarrierStatusSchema.optional(),
+});
+
+const TelemetryIngestResponseSchema = z.object({
+  accepted: z.number().int().nonnegative(),
+  sessionId: z.string(),
+  highestSeqId: z.number().int().nonnegative(),
+  receivedAt: z.string(),
+});
+
+const TelemetryEventRecordSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  source: z.enum(['CLIENT', 'SERVER']),
+  seqId: z.number().int(),
+  eventType: z.enum([
+    'FILE_FOCUS',
+    'EDIT_BURST',
+    'SESSION_LIFECYCLE',
+    'TEST_EXECUTION',
+    'GIT_CHECKPOINT',
+    'SUBMISSION_BARRIER',
+    'CHAT_INTERACTION',
+  ]),
+  clientTs: z.string(),
+  receivedAt: z.string(),
+  clockSkewMs: z.number().nullable(),
+  payload: z.record(z.unknown()),
+});
+
+const SessionTelemetryResponseSchema = z.object({
+  sessionId: z.string(),
+  lastFlushedSeqId: z.number().int(),
+  events: z.array(TelemetryEventRecordSchema),
 });
 
 const ListChallengesResponseSchema = z.object({
@@ -295,9 +349,16 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
   async submitSolution(
     sessionId: string,
     inlinePatch?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { expectedLastSeqId?: number }
   ): Promise<SubmitSolutionResponse> {
-    const body = inlinePatch !== undefined ? { gitPatch: inlinePatch } : {};
+    const body: Record<string, unknown> = {};
+    if (inlinePatch !== undefined) {
+      body.gitPatch = inlinePatch;
+    }
+    if (options?.expectedLastSeqId !== undefined && options.expectedLastSeqId > 0) {
+      body.expectedLastSeqId = options.expectedLastSeqId;
+    }
     const data = await this.requestJson(
       `/api/sessions/${encodeURIComponent(sessionId)}/submit`,
       {
@@ -308,6 +369,36 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       this.executionTimeoutMs
     );
     return parseResponseSchema(SubmitSolutionResponseSchema, data);
+  }
+
+  async ingestTelemetry(
+    request: TelemetryIngestRequest,
+    options?: { signal?: AbortSignal; keepalive?: boolean }
+  ): Promise<TelemetryIngestResponse> {
+    const init: RequestInit = {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: request.sessionId,
+        events: request.events,
+      }),
+    };
+    if (options?.keepalive !== undefined) {
+      init.keepalive = options.keepalive;
+    }
+    const data = await this.requestJson('/api/v1/telemetry', init, options?.signal);
+    return parseResponseSchema(TelemetryIngestResponseSchema, data);
+  }
+
+  async getSessionTelemetry(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<SessionTelemetryResponse> {
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/telemetry`,
+      { method: 'GET' },
+      signal
+    );
+    return parseResponseSchema(SessionTelemetryResponseSchema, data);
   }
 
   private async requestJson(

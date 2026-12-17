@@ -109,6 +109,7 @@ function createFakeMonacoRuntime() {
     getModel: () => IMonacoTextModel | null;
     isReadOnly: () => boolean;
     triggerCursor: (line: number, col: number) => void;
+    triggerPaste: (text: string) => void;
     triggerCommand: (binding: number) => void;
   }> = [];
 
@@ -137,6 +138,7 @@ function createFakeMonacoRuntime() {
             currentValue = next;
             listeners.forEach((fn) => fn());
           },
+          getValueInRange: () => currentValue,
           getLanguageId: () => currentLang,
           onDidChangeContent: (cb: () => void) => {
             listeners.add(cb);
@@ -171,6 +173,16 @@ function createFakeMonacoRuntime() {
         const cursorListeners = new Set<
           (e: { position: { lineNumber: number; column: number } }) => void
         >();
+        const pasteListeners = new Set<
+          (e: {
+            range: {
+              startLineNumber: number;
+              endLineNumber: number;
+              startColumn: number;
+              endColumn: number;
+            };
+          }) => void
+        >();
         const commands = new Map<number, () => void>();
 
         const editor = {
@@ -197,17 +209,48 @@ function createFakeMonacoRuntime() {
               },
             };
           },
+          onDidPaste: (
+            listener: (e: {
+              range: {
+                startLineNumber: number;
+                endLineNumber: number;
+                startColumn: number;
+                endColumn: number;
+              };
+            }) => void
+          ) => {
+            pasteListeners.add(listener);
+            return {
+              dispose: () => {
+                pasteListeners.delete(listener);
+              },
+            };
+          },
           addCommand: (keybinding: number, handler: () => void) => {
             commands.set(keybinding, handler);
             return `cmd-${keybinding}`;
           },
           dispose: () => {
             cursorListeners.clear();
+            pasteListeners.clear();
             commands.clear();
           },
           isReadOnly: () => readOnly,
           triggerCursor: (lineNumber: number, column: number) => {
             cursorListeners.forEach((fn) => fn({ position: { lineNumber, column } }));
+          },
+          triggerPaste: (text: string) => {
+            currentModel?.setValue(text);
+            pasteListeners.forEach((fn) =>
+              fn({
+                range: {
+                  startLineNumber: 1,
+                  endLineNumber: 1,
+                  startColumn: 1,
+                  endColumn: text.length + 1,
+                },
+              })
+            );
           },
           triggerCommand: (binding: number) => {
             commands.get(binding)?.();
@@ -710,5 +753,84 @@ describe('WorkspaceShell UI integration', () => {
     expect(
       screen.queryByRole('button', { name: 'Reset to Baseline' })
     ).not.toBeInTheDocument();
+  });
+
+  it('instruments Monaco onDidPaste, visibilitychange/pagehide lifecycle, and removes listeners on unmount', async () => {
+    const ingestTelemetry = vi.fn(async (req) => ({
+      accepted: req.events.length,
+      sessionId: req.sessionId,
+      highestSeqId: req.events[req.events.length - 1].seqId,
+      receivedAt: '2026-12-17T00:00:00.000Z',
+    }));
+    const api = makeMockApi({ ingestTelemetry });
+    const fakeMonaco = createFakeMonacoRuntime();
+    const store = createWorkspaceStore({ apiClient: api, config, telemetryStorage: null });
+
+    const { unmount } = render(
+      <ThemeProvider>
+        <WorkspaceShell
+          slug="py-order-leak"
+          initialMode="B2B_OA"
+          store={store}
+          loadMonaco={fakeMonaco.loadMonaco}
+        />
+      </ThemeProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('tree')).toBeInTheDocument();
+    });
+
+    // Large paste (>= 120 chars) in B2B_OA triggers immediate EDIT_BURST telemetry flush
+    const editorInstance = fakeMonaco.createdCodeEditors[0];
+    act(() => {
+      editorInstance.triggerPaste('x'.repeat(140));
+    });
+
+    await waitFor(() => {
+      expect(ingestTelemetry).toHaveBeenCalledTimes(1);
+    });
+    expect(ingestTelemetry.mock.calls[0][0].events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          eventType: 'EDIT_BURST',
+          payload: expect.objectContaining({
+            filePath: 'src/order_service.py',
+            maxPasteChunkChars: 140,
+          }),
+        }),
+      ])
+    );
+
+    // visibilitychange -> hidden triggers keepalive flush
+    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await waitFor(() => {
+      expect(ingestTelemetry).toHaveBeenCalledTimes(2);
+    });
+    expect(ingestTelemetry.mock.calls[1][1]).toEqual({ keepalive: true });
+    expect(ingestTelemetry.mock.calls[1][0].events[0].eventType).toBe('SESSION_LIFECYCLE');
+    expect(ingestTelemetry.mock.calls[1][0].events[0].payload.state).toBe('HIDDEN');
+
+    // Unmount cleans up all window/document listeners (post-unmount events emit 0 calls)
+    unmount();
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(ingestTelemetry).toHaveBeenCalledTimes(2);
+
+    if (origVisibility) {
+      Object.defineProperty(document, 'visibilityState', origVisibility);
+    } else {
+      delete (document as { visibilityState?: string }).visibilityState;
+    }
   });
 });

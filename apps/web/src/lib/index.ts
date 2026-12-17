@@ -65,3 +65,9 @@ export {
   type PatchSyncSnapshot,
   type PatchSyncStatus,
 } from './patch-sync-scheduler';
+export {
+  TelemetryBatcher,
+  type TelemetryBatcherOptions,
+  type TelemetryBatcherSnapshot,
+  type TelemetryStorage,
+} from './telemetry-batcher';

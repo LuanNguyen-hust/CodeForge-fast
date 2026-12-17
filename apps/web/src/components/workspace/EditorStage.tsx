@@ -21,6 +21,7 @@ export interface EditorStageProps {
   onCloseTab: (path: string) => void;
   onSelectDiffPath: (path: string) => void;
   onUpdateFileContent: (path: string, content: string) => void;
+  onEditorPaste?: (path: string, pastedChars: number) => void;
   onRunShortcut: () => void;
   onToggleSidebarShortcut: () => void;
   loadMonaco?: () => Promise<MonacoRuntimeApi>;
@@ -41,6 +42,7 @@ export function EditorStage({
   onCloseTab,
   onSelectDiffPath,
   onUpdateFileContent,
+  onEditorPaste,
   onRunShortcut,
   onToggleSidebarShortcut,
   loadMonaco,
@@ -129,6 +131,7 @@ export function EditorStage({
         theme={theme}
         onSelectDiffPath={onSelectDiffPath}
         onUpdateFileContent={onUpdateFileContent}
+        onEditorPaste={onEditorPaste}
         onCursorChange={(line, column) => setCursor({ line, column })}
         onRunShortcut={onRunShortcut}
         onToggleSidebarShortcut={onToggleSidebarShortcut}

@@ -10,6 +10,12 @@ export interface IMonacoTextModel {
   readonly uri: IMonacoUri;
   getValue(): string;
   setValue(newValue: string): void;
+  getValueInRange?: (range: {
+    startLineNumber: number;
+    endLineNumber: number;
+    startColumn: number;
+    endColumn: number;
+  }) => string;
   getLanguageId(): string;
   onDidChangeContent(listener: () => void): IMonacoDisposable;
   dispose(): void;

@@ -19,6 +19,10 @@ import {
   type PatchSyncStatus,
 } from '../lib/patch-sync-scheduler';
 import {
+  TelemetryBatcher,
+  type TelemetryStorage,
+} from '../lib/telemetry-batcher';
+import {
   applyUnifiedPatchToBuffers,
   generateUnifiedDiffWithStats,
   type DiffStats,
@@ -83,6 +87,12 @@ export interface WorkspaceStoreState {
   closeTab: (path: string) => void;
   setEditorViewMode: (mode: 'code' | 'diff') => void;
   updateFileContent: (path: string, nextContent: string) => void;
+  recordEditorPaste: (filePath: string, pastedChars: number) => void;
+  recordLifecycleState: (
+    state: 'ACTIVE' | 'HIDDEN' | 'IDLE' | 'RESUMED',
+    reason?: string
+  ) => void;
+  flushTelemetry: (keepalive?: boolean) => Promise<void>;
   revertFile: (path: string) => void;
   revertAllFiles: () => void;
   flushPatchSync: () => Promise<void>;
@@ -96,6 +106,7 @@ export interface WorkspaceStoreDeps {
   apiClient: ICodeForgeApiClient;
   config: WebConfig;
   maxHistoryEntries?: number;
+  telemetryStorage?: TelemetryStorage | null;
 }
 
 export type WorkspaceStoreApi = StoreApi<WorkspaceStoreState>;
@@ -180,6 +191,27 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
     },
   });
 
+  const telemetryBatcher = new TelemetryBatcher({
+    storage: deps.telemetryStorage,
+    sendBatch: async (request, options) => {
+      if (!deps.apiClient.ingestTelemetry) {
+        const highestSeqId = request.events.reduce(
+          (max, evt) => Math.max(max, evt.seqId),
+          0
+        );
+        return {
+          accepted: request.events.length,
+          sessionId: request.sessionId,
+          highestSeqId,
+          receivedAt: new Date().toISOString(),
+        };
+      }
+      return deps.apiClient.ingestTelemetry(request, {
+        keepalive: options?.keepalive,
+      });
+    },
+  });
+
   store = createStore<WorkspaceStoreState>((set, get) => ({
     workspaceStatus: 'idle',
     workspaceError: null,
@@ -209,6 +241,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       const signal = openAbortController.signal;
 
       scheduler.reset(0);
+      telemetryBatcher.dispose();
       executionAbortController?.abort();
       executionAbortController = null;
 
@@ -358,6 +391,19 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           executionHistory: [],
           lastSubmission: session.latestSubmission ?? null,
         });
+
+        if (session.status === 'ACTIVE') {
+          telemetryBatcher.attachSession(
+            session.id,
+            session.mode,
+            session.lastFlushedSeqId
+          );
+          if (preferredActive) {
+            telemetryBatcher.recordFileFocus(preferredActive, 'code');
+          }
+        } else {
+          telemetryBatcher.dispose();
+        }
       } catch (err) {
         if (seq !== openSequence || signal.aborted) {
           return;
@@ -382,6 +428,9 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         activeFilePath: filePath,
         openTabs: nextTabs,
       });
+      if (state.workspaceStatus === 'ready' && state.session?.status === 'ACTIVE') {
+        telemetryBatcher.recordFileFocus(filePath, state.editorViewMode);
+      }
     },
 
     closeTab(filePath: string): void {
@@ -402,7 +451,15 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
     },
 
     setEditorViewMode(mode: 'code' | 'diff'): void {
+      const state = get();
       set({ editorViewMode: mode });
+      if (
+        state.workspaceStatus === 'ready' &&
+        state.session?.status === 'ACTIVE' &&
+        state.activeFilePath
+      ) {
+        telemetryBatcher.recordFileFocus(state.activeFilePath, mode);
+      }
     },
 
     updateFileContent(filePath: string, nextContent: string): void {
@@ -440,6 +497,40 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         patchRevision: nextRevision,
       });
       scheduler.schedule(nextPatch, nextRevision);
+      telemetryBatcher.recordEditActivity(filePath, target.content, nextContent);
+    },
+
+    recordEditorPaste(filePath: string, pastedChars: number): void {
+      const state = get();
+      if (
+        state.workspaceStatus !== 'ready' ||
+        state.session?.status !== 'ACTIVE' ||
+        state.executionPhase === 'submitting'
+      ) {
+        return;
+      }
+      const target = state.files[filePath];
+      if (!target || target.readOnly) {
+        return;
+      }
+      telemetryBatcher.recordPaste(filePath, pastedChars);
+    },
+
+    recordLifecycleState(
+      lifecycleState: 'ACTIVE' | 'HIDDEN' | 'IDLE' | 'RESUMED',
+      reason?: string
+    ): void {
+      const state = get();
+      if (state.workspaceStatus !== 'ready' || state.session?.status !== 'ACTIVE') {
+        return;
+      }
+      telemetryBatcher.recordLifecycle(lifecycleState, reason);
+    },
+
+    async flushTelemetry(keepalive?: boolean): Promise<void> {
+      await telemetryBatcher
+        .flushNow(keepalive !== undefined ? { keepalive } : undefined)
+        .catch(() => undefined);
     },
 
     revertFile(filePath: string): void {
@@ -477,6 +568,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         patchRevision: nextRevision,
       });
       scheduler.schedule(nextPatch, nextRevision);
+      telemetryBatcher.recordEditActivity(filePath, target.content, target.originalContent);
     },
 
     revertAllFiles(): void {
@@ -489,11 +581,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         return;
       }
       const nextFiles: Record<string, WorkspaceFileBuffer> = {};
-      let changed = false;
+      const revertedEntries: Array<{ path: string; prev: string; next: string }> = [];
       for (const path of state.fileOrder) {
         const f = state.files[path];
         if (f.isDirty) {
-          changed = true;
+          revertedEntries.push({ path, prev: f.content, next: f.originalContent });
         }
         nextFiles[path] = {
           ...f,
@@ -501,7 +593,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           isDirty: false,
         };
       }
-      if (!changed) {
+      if (revertedEntries.length === 0) {
         return;
       }
 
@@ -513,6 +605,9 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         patchRevision: nextRevision,
       });
       scheduler.schedule('', nextRevision);
+      for (const entry of revertedEntries) {
+        telemetryBatcher.recordEditActivity(entry.path, entry.prev, entry.next);
+      }
     },
 
     async flushPatchSync(): Promise<void> {
@@ -543,7 +638,10 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       });
 
       try {
-        await scheduler.flushNow();
+        await Promise.all([
+          scheduler.flushNow(),
+          telemetryBatcher.flushNow().catch(() => undefined),
+        ]);
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
           return null;
         }
@@ -602,16 +700,26 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       });
 
       try {
-        await scheduler.flushNow();
+        await Promise.all([
+          scheduler.flushNow(),
+          telemetryBatcher.flushNow().catch(() => undefined),
+        ]);
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
           return null;
         }
         const patchToSubmit = get().currentPatch;
-        const result = await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal);
+        const expectedLastSeqId = telemetryBatcher.getLastEnqueuedSeqId();
+        const result =
+          expectedLastSeqId > 0
+            ? await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal, {
+                expectedLastSeqId,
+              })
+            : await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal);
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
           return null;
         }
         scheduler.cancel();
+        telemetryBatcher.clearSession(sessionId);
 
         const entry: ExecutionLogEntry = {
           id: `exec-${++logSeq}`,
@@ -658,6 +766,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       executionAbortController?.abort();
       executionAbortController = null;
       scheduler.reset(0);
+      telemetryBatcher.dispose();
       set({
         workspaceStatus: 'idle',
         workspaceError: null,

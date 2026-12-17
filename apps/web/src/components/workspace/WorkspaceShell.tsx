@@ -16,6 +16,8 @@ import { SubmitConfirmationModal } from './SubmitConfirmationModal';
 import { WorkspaceHeader } from './WorkspaceHeader';
 import { WorkspaceSkeleton } from './WorkspaceSkeleton';
 
+const INACTIVITY_IDLE_MS = 120_000;
+
 export interface WorkspaceShellProps {
   slug: string;
   initialMode?: SessionMode;
@@ -260,6 +262,77 @@ export function WorkspaceShell({
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [actions, state.workspaceStatus, state.challenge, state.session, state.executionPhase]);
+
+  // Instrument browser lifecycle (visibilitychange, pagehide) and 120s inactivity detector.
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      state.workspaceStatus !== 'ready' ||
+      state.session?.status !== 'ACTIVE'
+    ) {
+      return;
+    }
+
+    let isIdle = false;
+    let idleTimer: number | null = null;
+
+    const resetIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+      }
+      idleTimer = window.setTimeout(() => {
+        idleTimer = null;
+        if (!isIdle && document.visibilityState !== 'hidden') {
+          isIdle = true;
+          actions.recordLifecycleState('IDLE', 'inactivity');
+        }
+      }, INACTIVITY_IDLE_MS);
+    };
+
+    const handleUserActivity = () => {
+      if (isIdle) {
+        isIdle = false;
+        actions.recordLifecycleState('RESUMED', 'activity');
+      }
+      resetIdleTimer();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (idleTimer !== null) {
+          window.clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        actions.recordLifecycleState('HIDDEN', 'visibilitychange');
+      } else {
+        isIdle = false;
+        actions.recordLifecycleState('RESUMED', 'visibilitychange');
+        resetIdleTimer();
+      }
+    };
+
+    const handlePageHide = () => {
+      void actions.flushTelemetry(true);
+    };
+
+    resetIdleTimer();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pointerdown', handleUserActivity, { passive: true });
+    window.addEventListener('keydown', handleUserActivity, { passive: true });
+
+    return () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pointerdown', handleUserActivity);
+      window.removeEventListener('keydown', handleUserActivity);
+    };
+  }, [actions, state.workspaceStatus, state.session?.status, state.session?.id]);
 
   const handleRunTests = useCallback(() => {
     if (!canRun) return;
@@ -539,6 +612,7 @@ export function WorkspaceShell({
                 onCloseTab={actions.closeTab}
                 onSelectDiffPath={setDiffSelectedPath}
                 onUpdateFileContent={actions.updateFileContent}
+                onEditorPaste={actions.recordEditorPaste}
                 onRunShortcut={handleRunTests}
                 onToggleSidebarShortcut={handleToggleSidebar}
                 loadMonaco={loadMonaco}
