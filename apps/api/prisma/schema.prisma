@@ -54,8 +54,9 @@ model Session {
   startedAt         DateTime         @default(now()) @map("started_at") @db.Timestamptz
   expiresAt         DateTime?        @map("expires_at") @db.Timestamptz
   submittedAt       DateTime?        @map("submitted_at") @db.Timestamptz
-  challenge         Challenge        @relation(fields: [challengeId], references: [id])
+  challenge         Challenge           @relation(fields: [challengeId], references: [id])
   telemetryEvents   TelemetryEvent[]
+  checkpoints       SessionCheckpoint[]
   submissions       Submission[]
 
   @@index([userId, status])
@@ -83,6 +84,26 @@ model TelemetryEvent {
   @@unique([sessionId, source, seqId])
   @@index([sessionId, receivedAt])
   @@map("telemetry_events")
+}
+
+model SessionCheckpoint {
+  id                String   @id @default(uuid()) @db.Uuid
+  sessionId         String   @map("session_id") @db.Uuid
+  checkpointIndex   Int      @map("checkpoint_index")
+  label             String   @db.VarChar(80)
+  gitPatch          String   @map("git_patch") @db.Text
+  diffHash          String   @map("diff_hash") @db.VarChar(64)
+  patchBytes        Int      @map("patch_bytes")
+  filesTouched      String[] @default([]) @map("files_touched")
+  locDelta          Int      @default(0) @map("loc_delta")
+  publicTestsPassed Int?     @map("public_tests_passed")
+  publicTestsFailed Int?     @map("public_tests_failed")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  session           Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, checkpointIndex])
+  @@index([sessionId, createdAt])
+  @@map("session_checkpoints")
 }
 
 model Submission {

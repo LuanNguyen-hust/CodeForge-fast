@@ -103,9 +103,23 @@ export interface TestExecutionTelemetryPayload {
   peakMemoryKb: number;
   cpuTimeUs: number;
   durationMs: number;
+  diffHash?: string;
   modifiedFunctions?: string[];
   complexityDelta?: number;
   bannedViolations?: string[];
+}
+
+export interface GitCheckpointTelemetryPayload {
+  checkpointId: string;
+  checkpointIndex: number;
+  label: string;
+  diffHash: string;
+  patchBytes: number;
+  filesTouched: string[];
+  locDelta: number;
+  publicTestsPassed: number | null;
+  publicTestsFailed: number | null;
+  isUserSaved: boolean;
 }
 
 export interface SubmissionBarrierPayload {
@@ -322,6 +336,35 @@ export interface SubmissionRecord {
   cpuTimeUs: number;
   astDiffSummary: AstDiffSummary;
   createdAt: string;
+}
+
+export const MAX_SESSION_CHECKPOINTS = 10;
+export const MAX_CHECKPOINT_LABEL_LENGTH = 80;
+
+export interface SessionCheckpointRecord {
+  id: string;
+  sessionId: string;
+  checkpointIndex: number;
+  label: string;
+  gitPatch: string;
+  diffHash: string;
+  patchBytes: number;
+  filesTouched: string[];
+  locDelta: number;
+  publicTestsPassed: number | null;
+  publicTestsFailed: number | null;
+  createdAt: string;
+}
+
+export interface CreateCheckpointRequest {
+  label?: string;
+  gitPatch?: string;
+}
+
+export interface ListCheckpointsResponse {
+  sessionId: string;
+  maxCheckpoints: number;
+  checkpoints: SessionCheckpointRecord[];
 }
 
 export interface SubmitSolutionResponse {
