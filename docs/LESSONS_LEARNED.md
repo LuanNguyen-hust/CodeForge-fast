@@ -139,3 +139,12 @@
 ### Pipe-EOF Wall-Clock Timeout Bypass (`close(1); close(2)`) & Child `STDIN` Leak
 * **Symptom / Risk:** A child process closing `STDOUT_FILENO`/`STDERR_FILENO` caused `drain_output()` to exit on `read() == 0` (EOF) without killing the child, leaving `wait4()` blocked indefinitely past `timeout_ms`. Simultaneously, inheriting `STDIN_FILENO` from `worker_daemon` let child code mutate the shared NDJSON pipe (`O_NONBLOCK`).
 * **Resolution:** Track the monotonic deadline across both pipe polling and child exit (`waitid(..., WEXITED | WNOHANG | WNOWAIT)` loop until deadline), redirect child `STDIN_FILENO` to `/dev/null` and `SIGPIPE` to `SIG_DFL`, and use `pipe2(..., O_CLOEXEC)` for separate `stdout`/`stderr` pipes.
+
+---
+
+## Redis Streams & Telemetry Pipeline
+
+### Blocking `XREADGROUP` Connection Isolation, Trimmed PEL Entries & Batch FK Poison Pills
+* **Risk 1 (Shared connection stall):** Calling `XREADGROUP ... BLOCK <ms>` on the same `ioredis` connection used by `XADD` and `RedisPatchStore` head-of-line blocks all patch sync and ingestion commands while the consumer waits. Always use a dedicated `redis.duplicate({ commandTimeout: ... })` connection exclusively for blocking stream reads, and omit `BLOCK` entirely when `blockMs <= 0` (`BLOCK 0` blocks indefinitely in Redis).
+* **Risk 2 (Redis 7 trimmed pending entries):** When `XADD ... MAXLEN ~` evicts a stream entry while it is still pending in a consumer group PEL, `XAUTOCLAIM` returns `[streamId, null]`. Explicitly `XACK` `null`-payload entries instead of forwarding ghost empty strings to the DLQ.
+* **Risk 3 (Single FK poison pill aborting a 500-event batch):** A single orphaned `sessionId` (`Prisma P2003`) inside a micro-batched `createMany` fails the whole batch; on non-transient data/constraint errors (`P2003`, `P2000`, `P2007`, `P2025`, `22P02`), fall back to per-message isolation so valid sibling events commit while only the bad message moves to `telemetry:dlq`.
