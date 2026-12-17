@@ -6,17 +6,23 @@ import type { IAuthVerifier } from './auth/auth-verifier';
 import type { ApiConfig } from './config/env';
 import { AppError } from './errors/app-error';
 import type { IChallengeRepository } from './repositories/challenge-repository';
+import {
+  InMemoryCheckpointRepository,
+  type ICheckpointRepository,
+} from './repositories/checkpoint-repository';
 import type { ISessionRepository } from './repositories/session-repository';
 import {
   InMemoryTelemetryRepository,
   type ITelemetryRepository,
 } from './repositories/telemetry-repository';
 import { registerChallengeRoutes } from './routes/challenges';
+import { registerCheckpointRoutes } from './routes/checkpoints';
 import { registerHealthRoutes } from './routes/health';
 import { registerSessionRoutes } from './routes/sessions';
 import { registerTelemetryRoutes } from './routes/telemetry';
 import type { IChallengeFileProvider } from './services/challenge-file-provider';
 import { ChallengeService } from './services/challenge-service';
+import { CheckpointService } from './services/checkpoint-service';
 import { ExecutionService } from './services/execution-service';
 import { SessionService } from './services/session-service';
 import { TelemetryService } from './services/telemetry-service';
@@ -40,6 +46,7 @@ export interface AppDependencies {
   telemetryQueue?: ITelemetryQueue;
   telemetryRepo?: ITelemetryRepository;
   telemetryFlusher?: TelemetryFlusher;
+  checkpointRepo?: ICheckpointRepository;
   enableLogging?: boolean;
 }
 
@@ -143,6 +150,18 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     }
   );
 
+  const checkpointRepo = deps.checkpointRepo ?? new InMemoryCheckpointRepository();
+  const checkpointService = new CheckpointService(
+    deps.sessionRepo,
+    deps.patchStore,
+    checkpointRepo,
+    telemetryRepo,
+    telemetryService,
+    {
+      maxPatchBytes: deps.config.maxPatchBytes,
+    }
+  );
+
   const challengeService = new ChallengeService(deps.challengeRepo, deps.fileProvider);
   const sessionService = new SessionService(deps.challengeRepo, deps.sessionRepo, deps.patchStore);
   const executionService = new ExecutionService(
@@ -151,7 +170,8 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     deps.patchStore,
     deps.workerPool,
     telemetryService,
-    telemetryFlusher
+    telemetryFlusher,
+    checkpointRepo
   );
 
   app.register(async (instance) => {
@@ -166,6 +186,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       authVerifier: deps.authVerifier,
       sessionService,
       executionService,
+    });
+    await registerCheckpointRoutes(instance, {
+      config: deps.config,
+      authVerifier: deps.authVerifier,
+      checkpointService,
     });
     await registerTelemetryRoutes(instance, {
       config: deps.config,

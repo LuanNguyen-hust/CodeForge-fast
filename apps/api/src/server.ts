@@ -4,6 +4,7 @@ import Redis from 'ioredis';
 import { HmacAuthVerifier } from './auth/auth-verifier';
 import { loadApiConfig } from './config/env';
 import { PrismaChallengeRepository } from './repositories/prisma-challenge-repository';
+import { PrismaCheckpointRepository } from './repositories/checkpoint-repository';
 import { PrismaSessionRepository } from './repositories/session-repository';
 import { PrismaTelemetryRepository } from './repositories/telemetry-repository';
 import { FilesystemChallengeFileProvider } from './services/challenge-file-provider';
@@ -103,6 +104,7 @@ async function main(): Promise<void> {
     telemetryQueue,
     telemetryRepo,
     telemetryFlusher,
+    checkpointRepo: new PrismaCheckpointRepository(prisma),
     checkDatabaseHealth: async () => {
       await prisma.$queryRaw`SELECT 1`;
       return true;

@@ -9,10 +9,17 @@ import {
   type TelemetryBarrierStatus,
   type TestExecutionTelemetryPayload,
 } from '@codeforge/shared-types';
-import { ConflictError, NotFoundError, ServiceUnavailableError } from '../errors/app-error';
+import {
+  ConflictError,
+  NotFoundError,
+  ServiceUnavailableError,
+  ValidationError,
+} from '../errors/app-error';
 import type { IChallengeRepository } from '../repositories/challenge-repository';
+import type { ICheckpointRepository } from '../repositories/checkpoint-repository';
 import type { ISessionRepository, SessionEntity } from '../repositories/session-repository';
 import type { IPatchStore } from '../stores/patch-store';
+import { computePatchDiffHash } from './checkpoint-service';
 import type { TelemetryService } from './telemetry-service';
 import type { TelemetryFlusher } from './telemetry_flusher';
 import type { WorkerPoolService } from './worker-pool';
@@ -31,7 +38,8 @@ const SUBMIT_EXPIRY_GRACE_MS = 10_000;
 function buildTestExecutionPayload(
   mode: ExecutionMode,
   execution: ExecutionResponse,
-  durationMs: number
+  durationMs: number,
+  diffHash?: string
 ): Record<string, unknown> {
   const payload: TestExecutionTelemetryPayload = {
     mode,
@@ -48,6 +56,7 @@ function buildTestExecutionPayload(
     peakMemoryKb: execution.peakMemoryKb,
     cpuTimeUs: execution.cpuTimeUs,
     durationMs,
+    ...(diffHash !== undefined ? { diffHash } : {}),
     ...(execution.astSummary
       ? {
           modifiedFunctions: execution.astSummary.modifiedFunctions,
@@ -66,6 +75,7 @@ export class ExecutionService {
   private readonly workerPool: WorkerPoolService;
   private readonly telemetryService?: TelemetryService;
   private readonly telemetryFlusher?: TelemetryFlusher;
+  private readonly checkpointRepo?: ICheckpointRepository;
   private readonly inFlightSessions = new Set<string>();
 
   constructor(
@@ -74,7 +84,8 @@ export class ExecutionService {
     patchStore: IPatchStore,
     workerPool: WorkerPoolService,
     telemetryService?: TelemetryService,
-    telemetryFlusher?: TelemetryFlusher
+    telemetryFlusher?: TelemetryFlusher,
+    checkpointRepo?: ICheckpointRepository
   ) {
     this.sessionRepo = sessionRepo;
     this.challengeRepo = challengeRepo;
@@ -82,6 +93,7 @@ export class ExecutionService {
     this.workerPool = workerPool;
     this.telemetryService = telemetryService;
     this.telemetryFlusher = telemetryFlusher;
+    this.checkpointRepo = checkpointRepo;
   }
 
   async runPublic(
@@ -90,7 +102,7 @@ export class ExecutionService {
     inlinePatch?: string
   ): Promise<ExecutionResponse> {
     const startMs = Date.now();
-    const { execution } = await this.prepareAndExecute(
+    const { gitPatch, execution } = await this.prepareAndExecute(
       sessionId,
       userId,
       'PUBLIC_RUN',
@@ -102,7 +114,7 @@ export class ExecutionService {
       await this.telemetryService.recordServerEvent(
         sessionId,
         'TEST_EXECUTION',
-        buildTestExecutionPayload('PUBLIC_RUN', execution, durationMs)
+        buildTestExecutionPayload('PUBLIC_RUN', execution, durationMs, computePatchDiffHash(gitPatch))
       );
     }
 
@@ -113,8 +125,13 @@ export class ExecutionService {
     sessionId: string,
     userId: string,
     inlinePatch?: string,
-    expectedLastSeqId?: number
+    expectedLastSeqId?: number,
+    checkpointId?: string
   ): Promise<SubmitSolutionResponse> {
+    if (checkpointId !== undefined && inlinePatch !== undefined) {
+      throw new ValidationError('Cannot specify both gitPatch and checkpointId when submitting');
+    }
+
     const startMs = Date.now();
     let backgroundFlushKick: Promise<unknown> | null = null;
 
@@ -129,7 +146,8 @@ export class ExecutionService {
             .flushOnce({ blockMs: 0 })
             .catch(() => undefined);
         }
-      }
+      },
+      checkpointId
     );
     const durationMs = Date.now() - startMs;
 
@@ -153,6 +171,11 @@ export class ExecutionService {
       astDiffSummary: execution.astSummary ?? EMPTY_AST_SUMMARY,
     });
 
+    if (checkpointId !== undefined) {
+      // Sync promoted checkpoint patch only after submission commits (zero draft clobber on retryable 503).
+      await this.patchStore.savePatch(sessionId, gitPatch).catch(() => undefined);
+    }
+
     if (backgroundFlushKick) {
       await backgroundFlushKick;
     }
@@ -171,7 +194,12 @@ export class ExecutionService {
       await this.telemetryService.recordServerEvent(
         sessionId,
         'TEST_EXECUTION',
-        buildTestExecutionPayload('HIDDEN_SUBMIT', execution, durationMs)
+        buildTestExecutionPayload(
+          'HIDDEN_SUBMIT',
+          execution,
+          durationMs,
+          computePatchDiffHash(gitPatch)
+        )
       );
 
       if (telemetryBarrier) {
@@ -203,7 +231,8 @@ export class ExecutionService {
     userId: string,
     executionMode: ExecutionMode,
     inlinePatch?: string,
-    onValidated?: () => void
+    onValidated?: () => void,
+    checkpointId?: string
   ): Promise<{ session: SessionEntity; gitPatch: string; execution: ExecutionResponse }> {
     const session = await this.sessionRepo.findOwnedById(sessionId, userId);
     if (!session) {
@@ -230,14 +259,23 @@ export class ExecutionService {
         throw new NotFoundError('Challenge not found');
       }
 
-      onValidated?.();
-
       let gitPatch: string;
-      if (inlinePatch !== undefined) {
+      if (checkpointId !== undefined) {
+        const checkpoint = this.checkpointRepo
+          ? await this.checkpointRepo.findByIdForSession(session.id, checkpointId)
+          : null;
+        if (!checkpoint) {
+          throw new NotFoundError('Checkpoint not found');
+        }
+        onValidated?.();
+        gitPatch = checkpoint.gitPatch;
+      } else if (inlinePatch !== undefined) {
+        onValidated?.();
         // Enforce the same maxPatchBytes invariant via savePatch before executing.
         await this.patchStore.savePatch(session.id, inlinePatch);
         gitPatch = inlinePatch;
       } else {
+        onValidated?.();
         gitPatch = (await this.patchStore.getPatch(session.id)) ?? '';
       }
 

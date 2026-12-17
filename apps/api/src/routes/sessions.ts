@@ -29,7 +29,12 @@ const SubmitBodySchema = z
   .object({
     gitPatch: z.string().optional(),
     expectedLastSeqId: z.number().int().nonnegative().optional(),
+    checkpointId: z.string().uuid('Invalid checkpointId').optional(),
   })
+  .refine(
+    (data) => !(data.gitPatch !== undefined && data.checkpointId !== undefined),
+    { message: 'Cannot specify both gitPatch and checkpointId when submitting' }
+  )
   .optional();
 
 export interface SessionRouteDeps {
@@ -134,7 +139,8 @@ export async function registerSessionRoutes(
         id,
         user.userId,
         body?.gitPatch,
-        body?.expectedLastSeqId
+        body?.expectedLastSeqId,
+        body?.checkpointId
       );
       return reply.code(200).send(result);
     }
