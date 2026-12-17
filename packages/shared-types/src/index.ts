@@ -53,12 +53,155 @@ export interface ExecutionResponse {
   astSummary?: AstDiffSummary;
 }
 
-export type TelemetryEventType =
+export type TelemetryEventSource = 'CLIENT' | 'SERVER';
+
+export type TelemetryClientEventType =
   | 'FILE_FOCUS'
-  | 'GIT_CHECKPOINT'
+  | 'EDIT_BURST'
+  | 'SESSION_LIFECYCLE';
+
+export type TelemetryServerEventType =
   | 'TEST_EXECUTION'
-  | 'CHAT_INTERACTION'
+  | 'GIT_CHECKPOINT'
   | 'SUBMISSION_BARRIER';
+
+export type TelemetryEventType =
+  | TelemetryClientEventType
+  | TelemetryServerEventType
+  | 'CHAT_INTERACTION';
+
+export interface FileFocusPayload {
+  filePath: string;
+  prevFilePath?: string | null;
+  dwellMs?: number;
+  viewMode?: 'code' | 'diff';
+}
+
+export interface EditBurstPayload {
+  filePath: string;
+  linesAdded: number;
+  linesRemoved: number;
+  maxPasteChunkChars: number;
+  editCount: number;
+  durationMs: number;
+}
+
+export interface SessionLifecyclePayload {
+  state: 'ACTIVE' | 'HIDDEN' | 'IDLE' | 'RESUMED';
+  activeDurationMs?: number;
+  reason?: string;
+}
+
+export interface TestExecutionTelemetryPayload {
+  mode: ExecutionMode;
+  status: ExecutionStatus;
+  exitCode: number;
+  passedCount: number;
+  failedCount: number;
+  publicPassedCount?: number;
+  hiddenPassedCount?: number;
+  peakMemoryKb: number;
+  cpuTimeUs: number;
+  durationMs: number;
+  modifiedFunctions?: string[];
+  complexityDelta?: number;
+  bannedViolations?: string[];
+}
+
+export interface SubmissionBarrierPayload {
+  expectedClientSeqId: number;
+  flushedClientSeqId: number;
+  barrierSatisfied: boolean;
+  waitMs: number;
+  mode: SessionMode;
+  telemetryIncomplete: boolean;
+}
+
+export interface ClientTelemetryEventInput {
+  seqId: number;
+  eventType: TelemetryClientEventType;
+  clientTs: string;
+  payload: Record<string, unknown>;
+}
+
+export interface TelemetryIngestRequest {
+  sessionId: string;
+  events: ClientTelemetryEventInput[];
+}
+
+export interface TelemetryIngestResponse {
+  accepted: number;
+  sessionId: string;
+  highestSeqId: number;
+  receivedAt: string;
+}
+
+export interface TelemetryEventRecord {
+  id: string;
+  sessionId: string;
+  source: TelemetryEventSource;
+  seqId: number;
+  eventType: TelemetryEventType;
+  clientTs: string;
+  receivedAt: string;
+  clockSkewMs: number | null;
+  payload: Record<string, unknown>;
+}
+
+export interface SessionTelemetryResponse {
+  sessionId: string;
+  lastFlushedSeqId: number;
+  events: TelemetryEventRecord[];
+}
+
+export interface TelemetryBarrierStatus {
+  expectedClientSeqId: number;
+  flushedClientSeqId: number;
+  satisfied: boolean;
+  waitMs: number;
+  telemetryIncomplete: boolean;
+}
+
+export interface TelemetryPolicy {
+  mode: SessionMode;
+  maxBatchSize: number;
+  maxBatchBytes: number;
+  dirtyFlushIntervalMs: number | null;
+  flushOnVisibilityHidden: boolean;
+  immediatePasteFlushChars: number | null;
+  submissionBarrierTimeoutMs: number;
+  strictBarrierCheck: boolean;
+  clockSkewFlagThresholdMs: number | null;
+}
+
+export const TELEMETRY_POLICIES: Record<SessionMode, TelemetryPolicy> = {
+  B2C_TRAIN: {
+    mode: 'B2C_TRAIN',
+    maxBatchSize: 20,
+    maxBatchBytes: 32_768,
+    dirtyFlushIntervalMs: null,
+    flushOnVisibilityHidden: true,
+    immediatePasteFlushChars: null,
+    submissionBarrierTimeoutMs: 1_500,
+    strictBarrierCheck: false,
+    clockSkewFlagThresholdMs: null,
+  },
+  B2B_OA: {
+    mode: 'B2B_OA',
+    maxBatchSize: 15,
+    maxBatchBytes: 32_768,
+    dirtyFlushIntervalMs: 30_000,
+    flushOnVisibilityHidden: true,
+    immediatePasteFlushChars: 120,
+    submissionBarrierTimeoutMs: 3_000,
+    strictBarrierCheck: true,
+    clockSkewFlagThresholdMs: 60_000,
+  },
+};
+
+export function getTelemetryPolicy(mode: SessionMode): TelemetryPolicy {
+  return TELEMETRY_POLICIES[mode];
+}
 
 export interface ChallengeBrief {
   summary: string;
@@ -184,4 +327,5 @@ export interface SubmissionRecord {
 export interface SubmitSolutionResponse {
   submission: SubmissionRecord;
   execution: ExecutionResponse;
+  telemetryBarrier?: TelemetryBarrierStatus;
 }

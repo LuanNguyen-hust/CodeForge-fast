@@ -64,16 +64,24 @@ model Session {
   @@map("sessions")
 }
 
-model TelemetryEvent {
-  id        BigInt   @id @default(autoincrement())
-  sessionId String   @map("session_id") @db.Uuid
-  seqId     Int      @map("seq_id")
-  eventType String   @map("event_type") @db.VarChar(40)
-  clientTs  DateTime @map("client_ts") @db.Timestamptz
-  payload   Json
-  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+enum TelemetryEventSource {
+  CLIENT
+  SERVER
+}
 
-  @@unique([sessionId, seqId])
+model TelemetryEvent {
+  id         BigInt               @id @default(autoincrement())
+  sessionId  String               @map("session_id") @db.Uuid
+  source     TelemetryEventSource @default(CLIENT)
+  seqId      Int                  @map("seq_id")
+  eventType  String               @map("event_type") @db.VarChar(40)
+  clientTs   DateTime             @map("client_ts") @db.Timestamptz
+  receivedAt DateTime             @default(now()) @map("received_at") @db.Timestamptz
+  payload    Json
+  session    Session              @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, source, seqId])
+  @@index([sessionId, receivedAt])
   @@map("telemetry_events")
 }
 
