@@ -1,7 +1,11 @@
 'use client';
 
 import Link from 'next/link';
-import type { ChallengeSummary, SessionSummary } from '@codeforge/shared-types';
+import {
+  MAX_SESSION_CHECKPOINTS,
+  type ChallengeSummary,
+  type SessionSummary,
+} from '@codeforge/shared-types';
 import {
   formatLanguageLabel,
   formatSyncStatusLabel,
@@ -30,6 +34,10 @@ export interface WorkspaceHeaderProps {
   onOpenSubmitModal: () => void;
   coachSlotOpen: boolean;
   onToggleCoachSlot: () => void;
+  checkpointCount?: number;
+  maxCheckpoints?: number;
+  checkpointsOpen?: boolean;
+  onToggleCheckpoints?: () => void;
 }
 
 export function WorkspaceHeader({
@@ -50,6 +58,10 @@ export function WorkspaceHeader({
   onOpenSubmitModal,
   coachSlotOpen,
   onToggleCoachSlot,
+  checkpointCount = 0,
+  maxCheckpoints = MAX_SESSION_CHECKPOINTS,
+  checkpointsOpen = false,
+  onToggleCheckpoints,
 }: WorkspaceHeaderProps) {
   const displaySlug = challenge?.slug ?? slug;
   const isOaMode = session?.mode === 'B2B_OA';
@@ -131,6 +143,17 @@ export function WorkspaceHeader({
         {isSubmitted && <span className="pill pill-neutral">SUBMITTED</span>}
 
         <ThemeToggleButton />
+
+        <button
+          type="button"
+          className={`btn btn-secondary ${checkpointsOpen ? 'btn-active' : ''}`}
+          aria-expanded={checkpointsOpen}
+          aria-haspopup="dialog"
+          onClick={onToggleCheckpoints}
+          title="Session Checkpoints"
+        >
+          Checkpoints ({checkpointCount}/{maxCheckpoints})
+        </button>
 
         <button
           type="button"

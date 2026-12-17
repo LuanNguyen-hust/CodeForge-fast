@@ -58,6 +58,9 @@ export function useWorkspaceController(
       flushPatchSync: state.flushPatchSync,
       runCode: state.runCode,
       submitSolution: state.submitSolution,
+      saveCheckpoint: state.saveCheckpoint,
+      restoreCheckpoint: state.restoreCheckpoint,
+      clearCheckpointError: state.clearCheckpointError,
       clearExecutionError: state.clearExecutionError,
     }),
     [
@@ -74,6 +77,9 @@ export function useWorkspaceController(
       state.flushPatchSync,
       state.runCode,
       state.submitSolution,
+      state.saveCheckpoint,
+      state.restoreCheckpoint,
+      state.clearCheckpointError,
       state.clearExecutionError,
     ]
   );

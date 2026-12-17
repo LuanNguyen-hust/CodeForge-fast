@@ -3,7 +3,10 @@ import {
   ExecutionStatus,
   type ChallengeDetail,
   type ChallengeSummary,
+  type CreateCheckpointRequest,
   type ExecutionResponse,
+  type ListCheckpointsResponse,
+  type SessionCheckpointRecord,
   type SessionMode,
   type SessionSummary,
   type SessionTelemetryResponse,
@@ -61,8 +64,17 @@ export interface ICodeForgeApiClient {
     sessionId: string,
     inlinePatch?: string,
     signal?: AbortSignal,
-    options?: { expectedLastSeqId?: number }
+    options?: { expectedLastSeqId?: number; checkpointId?: string }
   ): Promise<SubmitSolutionResponse>;
+  listCheckpoints?(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<ListCheckpointsResponse>;
+  createCheckpoint?(
+    sessionId: string,
+    input?: CreateCheckpointRequest,
+    signal?: AbortSignal
+  ): Promise<SessionCheckpointRecord>;
   ingestTelemetry?(
     request: TelemetryIngestRequest,
     options?: { signal?: AbortSignal; keepalive?: boolean }
@@ -226,6 +238,27 @@ const SyncPatchResponseSchema = z.object({
   bytes: z.number().int().nonnegative(),
 });
 
+const SessionCheckpointRecordSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  checkpointIndex: z.number().int(),
+  label: z.string(),
+  gitPatch: z.string(),
+  diffHash: z.string(),
+  patchBytes: z.number().int().nonnegative(),
+  filesTouched: z.array(z.string()),
+  locDelta: z.number().int(),
+  publicTestsPassed: z.number().int().nullable(),
+  publicTestsFailed: z.number().int().nullable(),
+  createdAt: z.string(),
+});
+
+const ListCheckpointsResponseSchema = z.object({
+  sessionId: z.string(),
+  maxCheckpoints: z.number().int().positive(),
+  checkpoints: z.array(SessionCheckpointRecordSchema),
+});
+
 export interface FetchApiClientOptions {
   baseUrl: string;
   timeoutMs: number;
@@ -350,10 +383,12 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
     sessionId: string,
     inlinePatch?: string,
     signal?: AbortSignal,
-    options?: { expectedLastSeqId?: number }
+    options?: { expectedLastSeqId?: number; checkpointId?: string }
   ): Promise<SubmitSolutionResponse> {
     const body: Record<string, unknown> = {};
-    if (inlinePatch !== undefined) {
+    if (options?.checkpointId) {
+      body.checkpointId = options.checkpointId;
+    } else if (inlinePatch !== undefined) {
       body.gitPatch = inlinePatch;
     }
     if (options?.expectedLastSeqId !== undefined && options.expectedLastSeqId > 0) {
@@ -369,6 +404,34 @@ export class FetchCodeForgeApiClient implements ICodeForgeApiClient {
       this.executionTimeoutMs
     );
     return parseResponseSchema(SubmitSolutionResponseSchema, data);
+  }
+
+  async listCheckpoints(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<ListCheckpointsResponse> {
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+      { method: 'GET' },
+      signal
+    );
+    return parseResponseSchema(ListCheckpointsResponseSchema, data);
+  }
+
+  async createCheckpoint(
+    sessionId: string,
+    input?: CreateCheckpointRequest,
+    signal?: AbortSignal
+  ): Promise<SessionCheckpointRecord> {
+    const data = await this.requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      },
+      signal
+    );
+    return parseResponseSchema(SessionCheckpointRecordSchema, data);
   }
 
   async ingestTelemetry(

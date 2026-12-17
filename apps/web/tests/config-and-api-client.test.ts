@@ -442,4 +442,134 @@ describe('FetchCodeForgeApiClient', () => {
       code: 'INVALID_RESPONSE',
     });
   });
+
+  it('supports listCheckpoints, createCheckpoint, and checkpointId submitSolution without gitPatch', async () => {
+    const seen: Array<{ url: string; method: string; body?: string }> = [];
+    const sampleCheckpoint = {
+      id: 'cp-1',
+      sessionId: 'sess-1',
+      checkpointIndex: 1,
+      label: 'fix leak',
+      gitPatch: 'diff --git a/src/a.py b/src/a.py\n',
+      diffHash: 'abcdef1234567890',
+      patchBytes: 31,
+      filesTouched: ['src/a.py'],
+      locDelta: 2,
+      publicTestsPassed: 1,
+      publicTestsFailed: 0,
+      createdAt: '2026-12-17T00:05:00.000Z',
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      seen.push({
+        url,
+        method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+
+      if (url.endsWith('/api/sessions/sess-1/checkpoints') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            sessionId: 'sess-1',
+            maxCheckpoints: 10,
+            checkpoints: [sampleCheckpoint],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/sessions/sess-1/checkpoints') && method === 'POST') {
+        return new Response(JSON.stringify(sampleCheckpoint), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url.endsWith('/api/sessions/sess-1/submit') && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            submission: {
+              id: 'sub-cp-1',
+              sessionId: 'sess-1',
+              executionStatus: ExecutionStatus.PASSED,
+              deterministicPass: true,
+              publicTestsPassed: 1,
+              hiddenTestsPassed: 3,
+              peakMemoryKb: 1024,
+              cpuTimeUs: 500,
+              astDiffSummary: {
+                modifiedFunctions: ['solve'],
+                modifiedClasses: [],
+                complexityDelta: 0,
+                locDelta: 2,
+                bannedViolations: [],
+                sanitizedDiff: '',
+              },
+              createdAt: '2026-12-17T00:06:00.000Z',
+            },
+            execution: {
+              status: ExecutionStatus.PASSED,
+              exitCode: 0,
+              stdout: '4 passed',
+              stderr: '',
+              outputTruncated: false,
+              peakMemoryKb: 1024,
+              cpuTimeUs: 500,
+              passedCount: 4,
+              failedCount: 0,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(JSON.stringify({ bad: 'response' }), { status: 200 });
+    });
+
+    const client = new FetchCodeForgeApiClient({
+      baseUrl: 'http://localhost:3001',
+      timeoutMs: 5000,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const listed = await client.listCheckpoints('sess-1');
+    expect(listed.maxCheckpoints).toBe(10);
+    expect(listed.checkpoints).toHaveLength(1);
+    expect(listed.checkpoints[0].diffHash).toBe('abcdef1234567890');
+    expect(seen[0]).toEqual({
+      url: 'http://localhost:3001/api/sessions/sess-1/checkpoints',
+      method: 'GET',
+      body: undefined,
+    });
+
+    const created = await client.createCheckpoint('sess-1', {
+      label: 'fix leak',
+      gitPatch: sampleCheckpoint.gitPatch,
+    });
+    expect(created.id).toBe('cp-1');
+    expect(JSON.parse(seen[1].body!)).toEqual({
+      label: 'fix leak',
+      gitPatch: sampleCheckpoint.gitPatch,
+    });
+
+    // When checkpointId is provided, gitPatch MUST be omitted from POST body even if inlinePatch is passed
+    await client.submitSolution('sess-1', 'should-not-be-sent', undefined, {
+      checkpointId: 'cp-1',
+      expectedLastSeqId: 7,
+    });
+    const submitBody = JSON.parse(seen[2].body!);
+    expect(submitBody).toEqual({
+      checkpointId: 'cp-1',
+      expectedLastSeqId: 7,
+    });
+    expect('gitPatch' in submitBody).toBe(false);
+
+    // Invalid response shape throws 502 INVALID_RESPONSE
+    await expect(client.listCheckpoints('sess-other')).rejects.toMatchObject({
+      statusCode: 502,
+      code: 'INVALID_RESPONSE',
+    });
+  });
 });

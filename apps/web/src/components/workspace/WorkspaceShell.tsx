@@ -7,6 +7,7 @@ import { useTheme } from '../../hooks/use-theme';
 import { useWorkspaceController } from '../../hooks/use-workspace-controller';
 import { getChallengePresentation } from '../../lib/challenge-metadata';
 import type { ExecutionLogEntry, WorkspaceStoreApi } from '../../store/workspace-store';
+import { CheckpointsPopover } from './CheckpointsPopover';
 import { CoachPlaceholderSlot } from './CoachPlaceholderSlot';
 import { ConsoleDrawer, type ConsoleTab } from './ConsoleDrawer';
 import { EditorStage } from './EditorStage';
@@ -52,7 +53,9 @@ export function WorkspaceShell({
   const [consoleCollapsed, setConsoleCollapsed] = useState(false);
   const [consoleTab, setConsoleTab] = useState<ConsoleTab>('output');
   const [coachSlotOpen, setCoachSlotOpen] = useState(false);
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
+  const [submitCheckpointId, setSubmitCheckpointId] = useState<string | null>(null);
   const [diffSelectedPath, setDiffSelectedPath] = useState<string | null>(null);
   const [inspectedHistoryId, setInspectedHistoryId] = useState<string | null>(null);
   const [dismissedSyncRevision, setDismissedSyncRevision] = useState<number | null>(null);
@@ -350,7 +353,12 @@ export function WorkspaceShell({
       if (submitModalOpen) {
         if (e.key === 'Escape') {
           setSubmitModalOpen(false);
+          setSubmitCheckpointId(null);
         }
+        return;
+      }
+      if (checkpointsOpen && e.key === 'Escape') {
+        setCheckpointsOpen(false);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -365,7 +373,7 @@ export function WorkspaceShell({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [handleRunTests, handleToggleSidebar, submitModalOpen]);
+  }, [checkpointsOpen, handleRunTests, handleToggleSidebar, submitModalOpen]);
 
   // Sidebar & console drag resizing.
   const startSidebarResize = useCallback(
@@ -482,11 +490,15 @@ export function WorkspaceShell({
     }));
   }, [clearSessionIdFromUrl]);
 
-  const handleConfirmSubmit = useCallback(() => {
-    setSubmitModalOpen(false);
-    setConsoleCollapsed(false);
-    void actions.submitSolution();
-  }, [actions]);
+  const handleConfirmSubmit = useCallback(
+    (checkpointId?: string | null) => {
+      setSubmitModalOpen(false);
+      setSubmitCheckpointId(null);
+      setConsoleCollapsed(false);
+      void actions.submitSolution(checkpointId ?? undefined);
+    },
+    [actions]
+  );
 
   const handleSelectHistoryEntry = useCallback((entry: ExecutionLogEntry) => {
     setInspectedHistoryId(entry.id);
@@ -519,9 +531,43 @@ export function WorkspaceShell({
         canRun={canRun}
         canSubmit={canSubmit}
         onRunTests={handleRunTests}
-        onOpenSubmitModal={() => canSubmit && setSubmitModalOpen(true)}
+        onOpenSubmitModal={() => {
+          if (canSubmit) {
+            setCheckpointsOpen(false);
+            setSubmitCheckpointId(null);
+            setSubmitModalOpen(true);
+          }
+        }}
         coachSlotOpen={coachSlotOpen}
         onToggleCoachSlot={() => setCoachSlotOpen((prev) => !prev)}
+        checkpointCount={state.checkpoints.length}
+        maxCheckpoints={state.maxCheckpoints}
+        checkpointsOpen={checkpointsOpen}
+        onToggleCheckpoints={() => setCheckpointsOpen((prev) => !prev)}
+      />
+
+      <CheckpointsPopover
+        open={checkpointsOpen && state.workspaceStatus === 'ready'}
+        checkpoints={state.checkpoints}
+        maxCheckpoints={state.maxCheckpoints}
+        checkpointsLoading={state.checkpointsLoading}
+        checkpointSaving={state.checkpointSaving}
+        checkpointError={state.checkpointError}
+        files={state.files}
+        fileOrder={state.fileOrder}
+        canEdit={canEdit}
+        canSubmit={canSubmit}
+        isSubmitted={isSubmitted}
+        executionPhase={state.executionPhase}
+        onClose={() => setCheckpointsOpen(false)}
+        onSaveCheckpoint={actions.saveCheckpoint}
+        onRestoreCheckpoint={actions.restoreCheckpoint}
+        onSelectForSubmit={(checkpointId) => {
+          setCheckpointsOpen(false);
+          setSubmitCheckpointId(checkpointId);
+          setSubmitModalOpen(true);
+        }}
+        onClearError={actions.clearCheckpointError}
       />
 
       {state.workspaceStatus === 'error' ? (
@@ -669,7 +715,13 @@ export function WorkspaceShell({
         open={submitModalOpen}
         diffStats={diffStats}
         dirtyFiles={dirtyFiles}
-        onCancel={() => setSubmitModalOpen(false)}
+        checkpoints={state.checkpoints}
+        selectedCheckpointId={submitCheckpointId}
+        onSelectCheckpointId={setSubmitCheckpointId}
+        onCancel={() => {
+          setSubmitModalOpen(false);
+          setSubmitCheckpointId(null);
+        }}
         onConfirm={handleConfirmSubmit}
       />
     </div>

@@ -1,12 +1,15 @@
 import { createStore, type StoreApi } from 'zustand/vanilla';
-import type {
-  ChallengeSummary,
-  ExecutionMode,
-  ExecutionResponse,
-  SessionMode,
-  SessionSummary,
-  SubmissionRecord,
-  SubmitSolutionResponse,
+import {
+  MAX_CHECKPOINT_LABEL_LENGTH,
+  MAX_SESSION_CHECKPOINTS,
+  type ChallengeSummary,
+  type ExecutionMode,
+  type ExecutionResponse,
+  type SessionCheckpointRecord,
+  type SessionMode,
+  type SessionSummary,
+  type SubmissionRecord,
+  type SubmitSolutionResponse,
 } from '@codeforge/shared-types';
 import {
   ApiClientError,
@@ -81,6 +84,11 @@ export interface WorkspaceStoreState {
   lastExecution: ExecutionResponse | null;
   executionHistory: ExecutionLogEntry[];
   lastSubmission: SubmissionRecord | null;
+  checkpoints: SessionCheckpointRecord[];
+  maxCheckpoints: number;
+  checkpointsLoading: boolean;
+  checkpointSaving: boolean;
+  checkpointError: string | null;
 
   openChallengeWorkspace: (params: OpenChallengeParams) => Promise<void>;
   selectFile: (path: string) => void;
@@ -97,7 +105,10 @@ export interface WorkspaceStoreState {
   revertAllFiles: () => void;
   flushPatchSync: () => Promise<void>;
   runCode: () => Promise<ExecutionResponse | null>;
-  submitSolution: () => Promise<SubmitSolutionResponse | null>;
+  submitSolution: (checkpointId?: string) => Promise<SubmitSolutionResponse | null>;
+  saveCheckpoint: (label?: string) => Promise<SessionCheckpointRecord | null>;
+  restoreCheckpoint: (checkpointId: string) => boolean;
+  clearCheckpointError: () => void;
   clearExecutionError: () => void;
   dispose: () => void;
 }
@@ -162,6 +173,43 @@ function buildDiffAndStatsFromRecord(
       };
     })
   );
+}
+
+function buildFilesFromUnifiedPatch(
+  prevFiles: Record<string, WorkspaceFileBuffer>,
+  fileOrder: readonly string[],
+  gitPatch: string
+): {
+  files: Record<string, WorkspaceFileBuffer>;
+  changedEntries: Array<{ path: string; prev: string; next: string }>;
+  failedPaths: string[];
+} {
+  const baselineFiles = fileOrder.map((path) => ({
+    path,
+    content: prevFiles[path].originalContent,
+  }));
+  const rehydrated = applyUnifiedPatchToBuffers(baselineFiles, gitPatch);
+  const nextFiles: Record<string, WorkspaceFileBuffer> = {};
+  const changedEntries: Array<{ path: string; prev: string; next: string }> = [];
+
+  for (const path of fileOrder) {
+    const prevFile = prevFiles[path];
+    const nextContent = rehydrated.files[path] ?? prevFile.originalContent;
+    if (nextContent !== prevFile.content) {
+      changedEntries.push({ path, prev: prevFile.content, next: nextContent });
+    }
+    nextFiles[path] = {
+      ...prevFile,
+      content: nextContent,
+      isDirty: nextContent !== prevFile.originalContent,
+    };
+  }
+
+  return {
+    files: nextFiles,
+    changedEntries,
+    failedPaths: rehydrated.failedPaths,
+  };
 }
 
 export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreApi {
@@ -233,6 +281,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
     lastExecution: null,
     executionHistory: [],
     lastSubmission: null,
+    checkpoints: [],
+    maxCheckpoints: MAX_SESSION_CHECKPOINTS,
+    checkpointsLoading: false,
+    checkpointSaving: false,
+    checkpointError: null,
 
     async openChallengeWorkspace(params: OpenChallengeParams): Promise<void> {
       const seq = ++openSequence;
@@ -266,6 +319,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         lastExecution: null,
         executionHistory: [],
         lastSubmission: null,
+        checkpoints: [],
+        maxCheckpoints: MAX_SESSION_CHECKPOINTS,
+        checkpointsLoading: false,
+        checkpointSaving: false,
+        checkpointError: null,
       });
 
       try {
@@ -390,6 +448,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           lastExecution: null,
           executionHistory: [],
           lastSubmission: session.latestSubmission ?? null,
+          checkpoints: [],
+          maxCheckpoints: MAX_SESSION_CHECKPOINTS,
+          checkpointsLoading: Boolean(deps.apiClient.listCheckpoints),
+          checkpointSaving: false,
+          checkpointError: null,
         });
 
         if (session.status === 'ACTIVE') {
@@ -403,6 +466,32 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           }
         } else {
           telemetryBatcher.dispose();
+        }
+
+        if (deps.apiClient.listCheckpoints) {
+          try {
+            const listRes = await deps.apiClient.listCheckpoints(session.id, signal);
+            if (seq !== openSequence || signal.aborted || get().session?.id !== session.id) {
+              return;
+            }
+            const sorted = [...listRes.checkpoints].sort(
+              (a, b) => a.checkpointIndex - b.checkpointIndex
+            );
+            set({
+              checkpoints: sorted,
+              maxCheckpoints: listRes.maxCheckpoints,
+              checkpointsLoading: false,
+            });
+          } catch (cpErr) {
+            if (seq !== openSequence || signal.aborted || get().session?.id !== session.id) {
+              return;
+            }
+            set({
+              checkpointsLoading: false,
+              checkpointError:
+                cpErr instanceof Error ? cpErr.message : 'Failed to load checkpoints',
+            });
+          }
         }
       } catch (err) {
         if (seq !== openSequence || signal.aborted) {
@@ -676,7 +765,7 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       }
     },
 
-    async submitSolution(): Promise<SubmitSolutionResponse | null> {
+    async submitSolution(checkpointId?: string): Promise<SubmitSolutionResponse | null> {
       const state = get();
       if (
         state.workspaceStatus !== 'ready' ||
@@ -684,6 +773,21 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         state.session.status !== 'ACTIVE' ||
         state.executionPhase !== 'idle'
       ) {
+        return null;
+      }
+
+      const targetCheckpoint = checkpointId
+        ? state.checkpoints.find((c) => c.id === checkpointId) ?? null
+        : null;
+      if (checkpointId && !targetCheckpoint) {
+        const info: ExecutionErrorInfo = {
+          title: 'Checkpoint Not Found',
+          message: `Selected checkpoint '${checkpointId}' was not found in this session.`,
+        };
+        set({
+          executionError: info.message,
+          executionErrorInfo: info,
+        });
         return null;
       }
 
@@ -700,21 +804,33 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
       });
 
       try {
-        await Promise.all([
-          scheduler.flushNow(),
-          telemetryBatcher.flushNow().catch(() => undefined),
-        ]);
+        if (targetCheckpoint) {
+          await telemetryBatcher.flushNow().catch(() => undefined);
+        } else {
+          await Promise.all([
+            scheduler.flushNow(),
+            telemetryBatcher.flushNow().catch(() => undefined),
+          ]);
+        }
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
           return null;
         }
-        const patchToSubmit = get().currentPatch;
         const expectedLastSeqId = telemetryBatcher.getLastEnqueuedSeqId();
-        const result =
-          expectedLastSeqId > 0
-            ? await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal, {
-                expectedLastSeqId,
-              })
-            : await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal);
+        let result: SubmitSolutionResponse;
+        if (targetCheckpoint) {
+          result = await deps.apiClient.submitSolution(sessionId, undefined, signal, {
+            checkpointId: targetCheckpoint.id,
+            ...(expectedLastSeqId > 0 ? { expectedLastSeqId } : {}),
+          });
+        } else {
+          const patchToSubmit = get().currentPatch;
+          result =
+            expectedLastSeqId > 0
+              ? await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal, {
+                  expectedLastSeqId,
+                })
+              : await deps.apiClient.submitSolution(sessionId, patchToSubmit, signal);
+        }
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
           return null;
         }
@@ -727,19 +843,48 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
           timestamp: new Date().toISOString(),
           response: result.execution,
         };
-        set((prev) => ({
-          executionPhase: 'idle',
-          session: prev.session
-            ? {
-                ...prev.session,
-                status: 'SUBMITTED',
-                submittedAt: result.submission.createdAt,
-              }
-            : null,
-          lastExecution: result.execution,
-          lastSubmission: result.submission,
-          executionHistory: [entry, ...prev.executionHistory].slice(0, maxHistoryEntries),
-        }));
+        set((prev) => {
+          let nextFiles = prev.files;
+          let nextPatch = prev.currentPatch;
+          let nextDiffStats = prev.diffStats;
+          let nextSyncStatus = prev.syncStatus;
+          let nextSyncError = prev.syncError;
+
+          if (targetCheckpoint) {
+            const applied = buildFilesFromUnifiedPatch(
+              prev.files,
+              prev.fileOrder,
+              targetCheckpoint.gitPatch
+            );
+            if (applied.failedPaths.length === 0) {
+              const computed = buildDiffAndStatsFromRecord(applied.files, prev.fileOrder);
+              nextFiles = applied.files;
+              nextPatch = computed.patch;
+              nextDiffStats = computed.stats;
+              nextSyncStatus = 'synced';
+              nextSyncError = null;
+            }
+          }
+
+          return {
+            executionPhase: 'idle',
+            session: prev.session
+              ? {
+                  ...prev.session,
+                  status: 'SUBMITTED',
+                  submittedAt: result.submission.createdAt,
+                }
+              : null,
+            files: nextFiles,
+            currentPatch: nextPatch,
+            diffStats: nextDiffStats,
+            syncStatus: nextSyncStatus,
+            syncError: nextSyncError,
+            lastExecution: result.execution,
+            lastSubmission: result.submission,
+            executionHistory: [entry, ...prev.executionHistory].slice(0, maxHistoryEntries),
+          };
+        });
         return result;
       } catch (err) {
         if (signal.aborted || openSeq !== openSequence || get().session?.id !== sessionId) {
@@ -753,6 +898,140 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         });
         return null;
       }
+    },
+
+    async saveCheckpoint(label?: string): Promise<SessionCheckpointRecord | null> {
+      const state = get();
+      if (
+        state.workspaceStatus !== 'ready' ||
+        !state.session ||
+        state.session.status !== 'ACTIVE' ||
+        state.executionPhase === 'submitting' ||
+        state.checkpointSaving
+      ) {
+        return null;
+      }
+
+      if (state.checkpoints.length >= state.maxCheckpoints) {
+        set({
+          checkpointError: `Maximum of ${state.maxCheckpoints} checkpoints reached.`,
+        });
+        return null;
+      }
+
+      const trimmed = label !== undefined ? label.trim() : '';
+      if (trimmed.length > MAX_CHECKPOINT_LABEL_LENGTH) {
+        set({
+          checkpointError: `Checkpoint label must be ${MAX_CHECKPOINT_LABEL_LENGTH} characters or fewer.`,
+        });
+        return null;
+      }
+
+      if (!deps.apiClient.createCheckpoint) {
+        set({
+          checkpointError: 'Checkpoints API is not available.',
+        });
+        return null;
+      }
+
+      const openSeq = openSequence;
+      const sessionId = state.session.id;
+
+      set({
+        checkpointSaving: true,
+        checkpointError: null,
+      });
+
+      try {
+        await Promise.all([
+          scheduler.flushNow(),
+          telemetryBatcher.flushNow().catch(() => undefined),
+        ]);
+        if (openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
+        if (get().session?.status !== 'ACTIVE') {
+          set({ checkpointSaving: false });
+          return null;
+        }
+        const created = await deps.apiClient.createCheckpoint(sessionId, {
+          ...(trimmed ? { label: trimmed } : {}),
+          gitPatch: get().currentPatch,
+        });
+        if (openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
+        set((prev) => ({
+          checkpoints: [
+            ...prev.checkpoints.filter((cp) => cp.id !== created.id),
+            created,
+          ].sort((a, b) => a.checkpointIndex - b.checkpointIndex),
+          checkpointSaving: false,
+          checkpointError: null,
+        }));
+        return created;
+      } catch (err) {
+        if (openSeq !== openSequence || get().session?.id !== sessionId) {
+          return null;
+        }
+        set({
+          checkpointSaving: false,
+          checkpointError:
+            err instanceof Error ? err.message : 'Failed to save checkpoint',
+        });
+        return null;
+      }
+    },
+
+    restoreCheckpoint(checkpointId: string): boolean {
+      const state = get();
+      if (
+        state.workspaceStatus !== 'ready' ||
+        !state.session ||
+        state.session.status !== 'ACTIVE' ||
+        state.executionPhase !== 'idle'
+      ) {
+        return false;
+      }
+      const checkpoint = state.checkpoints.find((cp) => cp.id === checkpointId);
+      if (!checkpoint) {
+        return false;
+      }
+
+      const applied = buildFilesFromUnifiedPatch(
+        state.files,
+        state.fileOrder,
+        checkpoint.gitPatch
+      );
+      if (applied.failedPaths.length > 0) {
+        set({
+          checkpointError: `Could not restore checkpoint #${checkpoint.checkpointIndex} cleanly for: ${applied.failedPaths.join(', ')}`,
+        });
+        return false;
+      }
+
+      const { patch: nextPatch, stats: nextStats } = buildDiffAndStatsFromRecord(
+        applied.files,
+        state.fileOrder
+      );
+      const nextRevision = state.patchRevision + 1;
+
+      set({
+        files: applied.files,
+        currentPatch: nextPatch,
+        diffStats: nextStats,
+        patchRevision: nextRevision,
+        checkpointError: null,
+      });
+      scheduler.schedule(nextPatch, nextRevision);
+      for (const entry of applied.changedEntries) {
+        telemetryBatcher.recordEditActivity(entry.path, entry.prev, entry.next);
+      }
+      return true;
+    },
+
+    clearCheckpointError(): void {
+      set({ checkpointError: null });
     },
 
     clearExecutionError(): void {
@@ -788,6 +1067,11 @@ export function createWorkspaceStore(deps: WorkspaceStoreDeps): WorkspaceStoreAp
         lastExecution: null,
         executionHistory: [],
         lastSubmission: null,
+        checkpoints: [],
+        maxCheckpoints: MAX_SESSION_CHECKPOINTS,
+        checkpointsLoading: false,
+        checkpointSaving: false,
+        checkpointError: null,
       });
     },
   }));
