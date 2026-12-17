@@ -7,15 +7,26 @@ import type { ApiConfig } from './config/env';
 import { AppError } from './errors/app-error';
 import type { IChallengeRepository } from './repositories/challenge-repository';
 import type { ISessionRepository } from './repositories/session-repository';
+import {
+  InMemoryTelemetryRepository,
+  type ITelemetryRepository,
+} from './repositories/telemetry-repository';
 import { registerChallengeRoutes } from './routes/challenges';
 import { registerHealthRoutes } from './routes/health';
 import { registerSessionRoutes } from './routes/sessions';
+import { registerTelemetryRoutes } from './routes/telemetry';
 import type { IChallengeFileProvider } from './services/challenge-file-provider';
 import { ChallengeService } from './services/challenge-service';
 import { ExecutionService } from './services/execution-service';
 import { SessionService } from './services/session-service';
+import { TelemetryService } from './services/telemetry-service';
+import { TelemetryFlusher } from './services/telemetry_flusher';
 import type { WorkerPoolService } from './services/worker-pool';
 import type { IPatchStore } from './stores/patch-store';
+import {
+  InMemoryTelemetryQueue,
+  type ITelemetryQueue,
+} from './stores/telemetry-queue';
 
 export interface AppDependencies {
   config: ApiConfig;
@@ -26,6 +37,9 @@ export interface AppDependencies {
   fileProvider: IChallengeFileProvider;
   workerPool: WorkerPoolService;
   checkDatabaseHealth: () => Promise<boolean>;
+  telemetryQueue?: ITelemetryQueue;
+  telemetryRepo?: ITelemetryRepository;
+  telemetryFlusher?: TelemetryFlusher;
   enableLogging?: boolean;
 }
 
@@ -107,13 +121,37 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
     });
   });
 
+  const telemetryQueue =
+    deps.telemetryQueue ??
+    new InMemoryTelemetryQueue({ maxLen: deps.config.telemetryStreamMaxLen });
+  const telemetryRepo = deps.telemetryRepo ?? new InMemoryTelemetryRepository();
+  const telemetryFlusher =
+    deps.telemetryFlusher ??
+    new TelemetryFlusher(telemetryQueue, telemetryRepo, {
+      batchSize: deps.config.telemetryFlushBatchSize,
+      flushIntervalMs: deps.config.telemetryFlushIntervalMs,
+      maxDeliveries: deps.config.telemetryMaxDeliveries,
+      claimIdleMs: deps.config.telemetryClaimIdleMs,
+    });
+  const telemetryService = new TelemetryService(
+    deps.sessionRepo,
+    telemetryQueue,
+    telemetryRepo,
+    {
+      telemetryMaxEventsPerRequest: deps.config.telemetryMaxEventsPerRequest,
+      telemetryMaxBatchBytes: deps.config.telemetryMaxBatchBytes,
+    }
+  );
+
   const challengeService = new ChallengeService(deps.challengeRepo, deps.fileProvider);
   const sessionService = new SessionService(deps.challengeRepo, deps.sessionRepo, deps.patchStore);
   const executionService = new ExecutionService(
     deps.sessionRepo,
     deps.challengeRepo,
     deps.patchStore,
-    deps.workerPool
+    deps.workerPool,
+    telemetryService,
+    telemetryFlusher
   );
 
   app.register(async (instance) => {
@@ -128,6 +166,11 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       authVerifier: deps.authVerifier,
       sessionService,
       executionService,
+    });
+    await registerTelemetryRoutes(instance, {
+      config: deps.config,
+      authVerifier: deps.authVerifier,
+      telemetryService,
     });
   });
 

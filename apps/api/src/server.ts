@@ -5,7 +5,9 @@ import { HmacAuthVerifier } from './auth/auth-verifier';
 import { loadApiConfig } from './config/env';
 import { PrismaChallengeRepository } from './repositories/prisma-challenge-repository';
 import { PrismaSessionRepository } from './repositories/session-repository';
+import { PrismaTelemetryRepository } from './repositories/telemetry-repository';
 import { FilesystemChallengeFileProvider } from './services/challenge-file-provider';
+import { TelemetryFlusher } from './services/telemetry_flusher';
 import { WorkerPoolService } from './services/worker-pool';
 import {
   DockerWorkerFactory,
@@ -13,6 +15,7 @@ import {
   type IWorkerFactory,
 } from './services/worker-process';
 import { RedisPatchStore } from './stores/patch-store';
+import { RedisStreamTelemetryQueue } from './stores/telemetry-queue';
 import { buildApp } from './app';
 
 async function main(): Promise<void> {
@@ -26,6 +29,13 @@ async function main(): Promise<void> {
   });
   redis.on('error', (err) => {
     console.error('Redis client error:', err.message);
+  });
+
+  const telemetryReadRedis = redis.duplicate({
+    commandTimeout: Math.max(config.telemetryFlushIntervalMs + 5000, 10_000),
+  });
+  telemetryReadRedis.on('error', (err) => {
+    console.error('Telemetry read Redis client error:', err.message);
   });
 
   if (config.workerRuntime === 'docker') {
@@ -57,8 +67,23 @@ async function main(): Promise<void> {
     recycleAfterExecute: config.workerRuntime === 'docker',
   });
 
+  const telemetryQueue = new RedisStreamTelemetryQueue(redis, telemetryReadRedis, {
+    streamKey: config.telemetryStreamKey,
+    dlqStreamKey: config.telemetryDlqStreamKey,
+    consumerGroup: config.telemetryConsumerGroup,
+    maxLen: config.telemetryStreamMaxLen,
+  });
+  const telemetryRepo = new PrismaTelemetryRepository(prisma);
+  const telemetryFlusher = new TelemetryFlusher(telemetryQueue, telemetryRepo, {
+    batchSize: config.telemetryFlushBatchSize,
+    flushIntervalMs: config.telemetryFlushIntervalMs,
+    maxDeliveries: config.telemetryMaxDeliveries,
+    claimIdleMs: config.telemetryClaimIdleMs,
+  });
+
   await prisma.$connect();
   await workerPool.init();
+  await telemetryFlusher.start();
 
   const app = buildApp({
     config,
@@ -75,6 +100,9 @@ async function main(): Promise<void> {
     }),
     fileProvider: new FilesystemChallengeFileProvider(config.challengesRoot),
     workerPool,
+    telemetryQueue,
+    telemetryRepo,
+    telemetryFlusher,
     checkDatabaseHealth: async () => {
       await prisma.$queryRaw`SELECT 1`;
       return true;
@@ -96,7 +124,11 @@ async function main(): Promise<void> {
 
       app.log.info(`Shutting down on ${signal}`);
       await app.close().catch((err) => console.error('Error closing Fastify app:', err));
+      await telemetryFlusher
+        .stop()
+        .catch((err) => console.error('Error stopping telemetry flusher:', err));
       await workerPool.shutdown().catch((err) => console.error('Error shutting down worker pool:', err));
+      await telemetryReadRedis.quit().catch(() => telemetryReadRedis.disconnect());
       await redis.quit().catch(() => redis.disconnect());
       await prisma.$disconnect().catch((err) => console.error('Error disconnecting Prisma:', err));
       clearTimeout(hardTimeout);

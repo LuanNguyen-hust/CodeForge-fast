@@ -1,14 +1,20 @@
 import {
   ExecutionStatus,
+  getTelemetryPolicy,
   type AstDiffSummary,
   type ExecutionMode,
   type ExecutionResponse,
+  type SubmissionBarrierPayload,
   type SubmitSolutionResponse,
+  type TelemetryBarrierStatus,
+  type TestExecutionTelemetryPayload,
 } from '@codeforge/shared-types';
 import { ConflictError, NotFoundError, ServiceUnavailableError } from '../errors/app-error';
 import type { IChallengeRepository } from '../repositories/challenge-repository';
-import type { ISessionRepository } from '../repositories/session-repository';
+import type { ISessionRepository, SessionEntity } from '../repositories/session-repository';
 import type { IPatchStore } from '../stores/patch-store';
+import type { TelemetryService } from './telemetry-service';
+import type { TelemetryFlusher } from './telemetry_flusher';
 import type { WorkerPoolService } from './worker-pool';
 
 const EMPTY_AST_SUMMARY: AstDiffSummary = {
@@ -22,23 +28,60 @@ const EMPTY_AST_SUMMARY: AstDiffSummary = {
 
 const SUBMIT_EXPIRY_GRACE_MS = 10_000;
 
+function buildTestExecutionPayload(
+  mode: ExecutionMode,
+  execution: ExecutionResponse,
+  durationMs: number
+): Record<string, unknown> {
+  const payload: TestExecutionTelemetryPayload = {
+    mode,
+    status: execution.status,
+    exitCode: execution.exitCode,
+    passedCount: execution.passedCount,
+    failedCount: execution.failedCount,
+    ...(execution.publicPassedCount !== undefined
+      ? { publicPassedCount: execution.publicPassedCount }
+      : {}),
+    ...(execution.hiddenPassedCount !== undefined
+      ? { hiddenPassedCount: execution.hiddenPassedCount }
+      : {}),
+    peakMemoryKb: execution.peakMemoryKb,
+    cpuTimeUs: execution.cpuTimeUs,
+    durationMs,
+    ...(execution.astSummary
+      ? {
+          modifiedFunctions: execution.astSummary.modifiedFunctions,
+          complexityDelta: execution.astSummary.complexityDelta,
+          bannedViolations: execution.astSummary.bannedViolations,
+        }
+      : {}),
+  };
+  return payload as unknown as Record<string, unknown>;
+}
+
 export class ExecutionService {
   private readonly sessionRepo: ISessionRepository;
   private readonly challengeRepo: IChallengeRepository;
   private readonly patchStore: IPatchStore;
   private readonly workerPool: WorkerPoolService;
+  private readonly telemetryService?: TelemetryService;
+  private readonly telemetryFlusher?: TelemetryFlusher;
   private readonly inFlightSessions = new Set<string>();
 
   constructor(
     sessionRepo: ISessionRepository,
     challengeRepo: IChallengeRepository,
     patchStore: IPatchStore,
-    workerPool: WorkerPoolService
+    workerPool: WorkerPoolService,
+    telemetryService?: TelemetryService,
+    telemetryFlusher?: TelemetryFlusher
   ) {
     this.sessionRepo = sessionRepo;
     this.challengeRepo = challengeRepo;
     this.patchStore = patchStore;
     this.workerPool = workerPool;
+    this.telemetryService = telemetryService;
+    this.telemetryFlusher = telemetryFlusher;
   }
 
   async runPublic(
@@ -46,26 +89,49 @@ export class ExecutionService {
     userId: string,
     inlinePatch?: string
   ): Promise<ExecutionResponse> {
+    const startMs = Date.now();
     const { execution } = await this.prepareAndExecute(
       sessionId,
       userId,
       'PUBLIC_RUN',
       inlinePatch
     );
+    const durationMs = Date.now() - startMs;
+
+    if (this.telemetryService) {
+      await this.telemetryService.recordServerEvent(
+        sessionId,
+        'TEST_EXECUTION',
+        buildTestExecutionPayload('PUBLIC_RUN', execution, durationMs)
+      );
+    }
+
     return execution;
   }
 
   async submitSolution(
     sessionId: string,
     userId: string,
-    inlinePatch?: string
+    inlinePatch?: string,
+    expectedLastSeqId?: number
   ): Promise<SubmitSolutionResponse> {
-    const { gitPatch, execution } = await this.prepareAndExecute(
+    const startMs = Date.now();
+    let backgroundFlushKick: Promise<unknown> | null = null;
+
+    const { session, gitPatch, execution } = await this.prepareAndExecute(
       sessionId,
       userId,
       'HIDDEN_SUBMIT',
-      inlinePatch
+      inlinePatch,
+      () => {
+        if (expectedLastSeqId && expectedLastSeqId > 0 && this.telemetryFlusher) {
+          backgroundFlushKick = this.telemetryFlusher
+            .flushOnce({ blockMs: 0 })
+            .catch(() => undefined);
+        }
+      }
     );
+    const durationMs = Date.now() - startMs;
 
     if (execution.status === ExecutionStatus.SERVER_FAILURE) {
       throw new ServiceUnavailableError(
@@ -87,15 +153,58 @@ export class ExecutionService {
       astDiffSummary: execution.astSummary ?? EMPTY_AST_SUMMARY,
     });
 
-    return { submission, execution };
+    if (backgroundFlushKick) {
+      await backgroundFlushKick;
+    }
+
+    let telemetryBarrier: TelemetryBarrierStatus | undefined;
+    if (this.telemetryFlusher) {
+      const policy = getTelemetryPolicy(session.mode);
+      telemetryBarrier = await this.telemetryFlusher.waitForSequenceBarrier(
+        sessionId,
+        expectedLastSeqId ?? 0,
+        policy.submissionBarrierTimeoutMs
+      );
+    }
+
+    if (this.telemetryService) {
+      await this.telemetryService.recordServerEvent(
+        sessionId,
+        'TEST_EXECUTION',
+        buildTestExecutionPayload('HIDDEN_SUBMIT', execution, durationMs)
+      );
+
+      if (telemetryBarrier) {
+        const barrierPayload: SubmissionBarrierPayload = {
+          expectedClientSeqId: telemetryBarrier.expectedClientSeqId,
+          flushedClientSeqId: telemetryBarrier.flushedClientSeqId,
+          barrierSatisfied: telemetryBarrier.satisfied,
+          waitMs: telemetryBarrier.waitMs,
+          mode: session.mode,
+          telemetryIncomplete: telemetryBarrier.telemetryIncomplete,
+        };
+        await this.telemetryService.recordServerEvent(
+          sessionId,
+          'SUBMISSION_BARRIER',
+          barrierPayload as unknown as Record<string, unknown>
+        );
+      }
+    }
+
+    return {
+      submission,
+      execution,
+      ...(telemetryBarrier ? { telemetryBarrier } : {}),
+    };
   }
 
   private async prepareAndExecute(
     sessionId: string,
     userId: string,
     executionMode: ExecutionMode,
-    inlinePatch?: string
-  ): Promise<{ gitPatch: string; execution: ExecutionResponse }> {
+    inlinePatch?: string,
+    onValidated?: () => void
+  ): Promise<{ session: SessionEntity; gitPatch: string; execution: ExecutionResponse }> {
     const session = await this.sessionRepo.findOwnedById(sessionId, userId);
     if (!session) {
       throw new NotFoundError('Session not found');
@@ -121,6 +230,8 @@ export class ExecutionService {
         throw new NotFoundError('Challenge not found');
       }
 
+      onValidated?.();
+
       let gitPatch: string;
       if (inlinePatch !== undefined) {
         // Enforce the same maxPatchBytes invariant via savePatch before executing.
@@ -138,7 +249,7 @@ export class ExecutionService {
         bannedPaths: challenge.bannedPaths,
       });
 
-      return { gitPatch, execution };
+      return { session, gitPatch, execution };
     } finally {
       this.inFlightSessions.delete(session.id);
     }

@@ -58,6 +58,16 @@ const RawEnvSchema = z
     RUN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
     SUBMIT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).default(10),
     SUBMIT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(1000).default(60_000),
+    TELEMETRY_STREAM_KEY: z.string().min(1).default('telemetry:events'),
+    TELEMETRY_DLQ_STREAM_KEY: z.string().min(1).default('telemetry:dlq'),
+    TELEMETRY_CONSUMER_GROUP: z.string().min(1).default('telemetry-flushers'),
+    TELEMETRY_STREAM_MAX_LEN: z.coerce.number().int().min(100).max(5_000_000).default(100_000),
+    TELEMETRY_FLUSH_BATCH_SIZE: z.coerce.number().int().min(1).max(5000).default(500),
+    TELEMETRY_FLUSH_INTERVAL_MS: z.coerce.number().int().min(50).max(60_000).default(1000),
+    TELEMETRY_MAX_DELIVERIES: z.coerce.number().int().min(1).max(20).default(3),
+    TELEMETRY_CLAIM_IDLE_MS: z.coerce.number().int().min(1000).max(300_000).default(30_000),
+    TELEMETRY_MAX_EVENTS_PER_REQUEST: z.coerce.number().int().min(1).max(500).default(100),
+    TELEMETRY_MAX_BATCH_BYTES: z.coerce.number().int().min(1024).max(1_048_576).default(65_536),
   })
   .superRefine((data, ctx) => {
     const allowDev = data.ALLOW_DEV_USER_HEADER ?? data.NODE_ENV !== 'production';
@@ -120,6 +130,16 @@ export interface ApiConfig {
   runRateLimitWindowMs: number;
   submitRateLimitMax: number;
   submitRateLimitWindowMs: number;
+  telemetryStreamKey: string;
+  telemetryDlqStreamKey: string;
+  telemetryConsumerGroup: string;
+  telemetryStreamMaxLen: number;
+  telemetryFlushBatchSize: number;
+  telemetryFlushIntervalMs: number;
+  telemetryMaxDeliveries: number;
+  telemetryClaimIdleMs: number;
+  telemetryMaxEventsPerRequest: number;
+  telemetryMaxBatchBytes: number;
 }
 
 export function loadApiConfig(rawEnv: Record<string, string | undefined> = process.env): ApiConfig {
@@ -159,5 +179,15 @@ export function loadApiConfig(rawEnv: Record<string, string | undefined> = proce
     runRateLimitWindowMs: parsed.RUN_RATE_LIMIT_WINDOW_MS,
     submitRateLimitMax: parsed.SUBMIT_RATE_LIMIT_MAX,
     submitRateLimitWindowMs: parsed.SUBMIT_RATE_LIMIT_WINDOW_MS,
+    telemetryStreamKey: parsed.TELEMETRY_STREAM_KEY,
+    telemetryDlqStreamKey: parsed.TELEMETRY_DLQ_STREAM_KEY,
+    telemetryConsumerGroup: parsed.TELEMETRY_CONSUMER_GROUP,
+    telemetryStreamMaxLen: parsed.TELEMETRY_STREAM_MAX_LEN,
+    telemetryFlushBatchSize: parsed.TELEMETRY_FLUSH_BATCH_SIZE,
+    telemetryFlushIntervalMs: parsed.TELEMETRY_FLUSH_INTERVAL_MS,
+    telemetryMaxDeliveries: parsed.TELEMETRY_MAX_DELIVERIES,
+    telemetryClaimIdleMs: parsed.TELEMETRY_CLAIM_IDLE_MS,
+    telemetryMaxEventsPerRequest: parsed.TELEMETRY_MAX_EVENTS_PER_REQUEST,
+    telemetryMaxBatchBytes: parsed.TELEMETRY_MAX_BATCH_BYTES,
   };
 }

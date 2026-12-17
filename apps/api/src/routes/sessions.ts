@@ -25,6 +25,13 @@ const ExecuteBodySchema = z
   })
   .optional();
 
+const SubmitBodySchema = z
+  .object({
+    gitPatch: z.string().optional(),
+    expectedLastSeqId: z.number().int().nonnegative().optional(),
+  })
+  .optional();
+
 export interface SessionRouteDeps {
   config: ApiConfig;
   authVerifier: IAuthVerifier;
@@ -122,8 +129,13 @@ export async function registerSessionRoutes(
     async (request, reply) => {
       const user = deps.authVerifier.verify(request.headers);
       const { id } = SessionIdParamsSchema.parse(request.params);
-      const body = ExecuteBodySchema.parse(request.body);
-      const result = await deps.executionService.submitSolution(id, user.userId, body?.gitPatch);
+      const body = SubmitBodySchema.parse(request.body);
+      const result = await deps.executionService.submitSolution(
+        id,
+        user.userId,
+        body?.gitPatch,
+        body?.expectedLastSeqId
+      );
       return reply.code(200).send(result);
     }
   );
