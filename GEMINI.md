@@ -1,28 +1,20 @@
-# CodeForge-fast Agent Operating Rules
+# CodeForge — AI Collaboration & Engineering Rules
 
-This document defines the operating rules for Antigravity across all conversations in the **CodeForge-fast** repository.
+This document defines the engineering standards, repository boundaries, and documentation workflow for AI-assisted development in **CodeForge**.
 
 ---
 
-## 1. Fast-Track Autonomous Engineering Mode
+## 1. Repository Scope & Guardrails
 
-This repository (`CodeForge-fast`) is a dedicated fast-track duplicate of **CodeForge** focused on shipping a complete, deployable end-to-end product quickly.
-
-* The agent is authorized to **autonomously design, implement, refactor, and test all files** across the entire codebase, including core modules:
-  * `services/cpp-worker/src/workspace_transaction.cpp`
-  * `services/cpp-worker/src/cgroup_supervisor.cpp`
-  * `services/cpp-worker/src/ast_differ.cpp`
-  * `services/ai-engine/src/socratic_graph.py`
-  * `apps/api/src/services/telemetry_flusher.ts`
-  * Any other algorithmic, systems execution, or architectural domain logic.
-* **Keep `CodeForge` isolated:** Never modify or push to the separate hand-coded learning repository (`/home/dave/CodeForge` / `LuanNguyen-hust/CodeForge`).
+* **Full-Stack Scope:** All modules in this repository are open for AI-assisted implementation, refactoring, and testing under user direction—including core systems and backend modules (`services/cpp-worker/src/*`, `apps/api/src/*`, `apps/web/src/*`, and `services/ai-engine/src/*`).
+* **Strict Workspace Isolation:** Only modify, commit to, or push to this repository; never touch sibling repositories outside this workspace.
 
 ---
 
 ## 2. Engineering & Verification Standards
 
-1. **Autonomous Execution:** Implement features, core systems logic, and plumbing thoroughly, cleanly, and idiomatically.
-2. **End-to-End Verification:** Always run builds, typechecks, and test suites (covering happy paths, unhappy paths, and boundary cases) to verify changes before claiming completion.
+1. **Idiomatic Implementation:** Keep changes scoped, modular, and aligned with existing architecture and security invariants.
+2. **End-to-End Verification:** Run builds, typechecks, and test suites (covering happy, unhappy, and boundary cases) before marking any task complete.
 3. **Atomic Git Commits:** Use Conventional Commits (`<type>(<scope>): <description>`) as the primary chronological changelog.
 
 ---
